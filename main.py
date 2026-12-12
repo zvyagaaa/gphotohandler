@@ -441,6 +441,12 @@ class App(tk.Tk):
             return
         dest_dir = Path(dest_str)
 
+        ok, space_message = downloader.check_destination(dest_dir)
+        applog.log(f"destination check: {space_message}")
+        if not ok:
+            messagebox.showerror("Destination problem", space_message)
+            return
+
         # Validate date entries (if filled in).
         from_str = self._date_from_var.get().strip()
         to_str = self._date_to_var.get().strip()
@@ -537,6 +543,7 @@ class App(tk.Tk):
         self._cancel_btn.config(state="normal")
         self._log_line("─" * 50)
         self._log_line(f"Starting download → {dest_dir}")
+        self._log_line(f"Destination: {space_message}")
         applog.log(
             f"run start: source={'album' if is_album else 'all'}, album={album_key or '-'}, "
             f"dates={from_str or '-'}..{to_str or '-'}, media={media_type}, "

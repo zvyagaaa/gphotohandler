@@ -36,6 +36,8 @@ python main.py
 - **Deduplication** tracks `media_key` (not filename) in `.gphoto_manifest.json`; use `_unique_path()` to resolve collisions. Entry shape: `{"path", "size", "sha256", "verified", "deleted", "deleted_at"}`; load tolerates legacy plain-string entries.
 - **Deletion is destructive and must stay gated** — never call `move_to_trash()` without a passing `verify_file()` + empty `deletion_blocker()`. Photos require a match against the API-reported size; trash writes are always confirmed via `media_in_trash()` (GetItemInfo → `trash_timestamp`), because `MoveToTrash` returns an empty body on success.
 - **Downloads go to `<name>.part`** and are `Path.replace()`d only after the stream ends, so an interrupted run never leaves a file that looks complete.
+- **Never measure speed with `iter_content()`** — a blocking read returns only when the whole chunk has arrived, so a trickle looks like one healthy read. `_consume_stream()` uses `raw.read1()` and checks KB/s per chunk; `DownloadTooSlow` is raised and `_download_to_file()` must not fall back to another URL on it.
+- **Space is checked per file** in the job loop (`_free_space()`, `_SPACE_HEADROOM`), not only at start: a full disk otherwise yields files that look like network errors.
 - **Download URLs**: photos → `base_url + "=d"`, videos → `base_url + "=dv"`.
 - **Date sub-directory**: `YYYY/YYYY-MM/` computed by `_date_subdir()` from epoch seconds.
 - **Timestamp normalization**: call `_to_seconds()` before any epoch math — the API returns milliseconds when value > 10¹².

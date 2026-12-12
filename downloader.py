@@ -40,6 +40,7 @@ from __future__ import annotations
 import hashlib
 import json
 import queue
+import shutil
 import threading
 import time
 from dataclasses import dataclass
@@ -68,11 +69,25 @@ _MAX_CONSECUTIVE_TRASH_FAILURES = 3  # then stop deleting, keep downloading
 _IDLE_NOTE_AFTER = 15     # seconds of silence before the UI gets a heartbeat
 _IDLE_TIMEOUT = 600       # seconds without any new item -> abort the job
 
+# A connection that stays alive but sends a trickle never trips the read
+# timeout, so throughput is checked explicitly.
+_MIN_SPEED_BYTES = 20 * 1024       # below ~20 KB/s ...
+_MIN_SPEED_WINDOW = 60.0           # ... sustained for this long => abort
+_MAX_TRANSFER_SECONDS = 3600.0     # hard cap per file / per comparison
+
+_SPACE_HEADROOM = 100 * 1024 * 1024       # keep this much free on top of a file
+_MIN_FREE_BYTES = 200 * 1024 * 1024       # below this we stop the run
+_LOW_SPACE_WARN = 2 * 1024 * 1024 * 1024  # below this we warn once
+
 _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/124.0.0.0 Safari/537.36"
 )
+
+
+class DownloadTooSlow(RuntimeError):
+    """The transfer stalled or trickled below the accepted speed."""
 
 
 # ── Manifest helpers ──────────────────────────────────────────────────────────
@@ -310,20 +325,63 @@ class Verification:
     rendition_mismatch: bool = False
 
 
+def _close_quietly(resp: requests.Response) -> None:
+    """Close a response without letting a half-read body raise on close."""
+    try:
+        resp.close()
+    except Exception:  # noqa: BLE001 — closing must never mask the real error
+        pass
+
+
+def _consume_stream(resp: requests.Response, sink, what: str) -> int:
+    """Feed response chunks to `sink`, aborting a transfer that trickles.
+
+    `iter_content()` is not usable for this: a blocking read returns only when
+    the whole chunk (256 KB) has arrived, so a connection delivering 1 KB/s
+    looks like one long healthy read and no speed can be measured. urllib3's
+    `read1()` returns as soon as any bytes are available, which makes per-chunk
+    speed checking honest. A completely silent connection is still caught by the
+    60 s read timeout.
+    """
+    raw = getattr(resp, "raw", None)
+    read1 = getattr(raw, "read1", None)
+    started = time.monotonic()
+    total = 0
+
+    while True:
+        chunk = read1(_CHUNK_SIZE) if read1 is not None else raw.read(_CHUNK_SIZE)
+        if not chunk:
+            break
+        total += len(chunk)
+        sink(chunk)
+
+        elapsed = time.monotonic() - started
+        if elapsed > _MAX_TRANSFER_SECONDS:
+            raise DownloadTooSlow(_too_slow_text(what, total, started))
+        if elapsed > _MIN_SPEED_WINDOW and total / elapsed < _MIN_SPEED_BYTES:
+            raise DownloadTooSlow(_too_slow_text(what, total, started))
+
+    return total
+
+
+def _too_slow_text(what: str, total: int, started: float) -> str:
+    elapsed = max(0.001, time.monotonic() - started)
+    return (
+        f"{what} too slow: {total / 1024 / elapsed:.1f} KB/s over {elapsed:.0f} s "
+        f"({total} bytes received)"
+    )
+
+
 def _stream_sha256(session: requests.Session, url: str) -> tuple[str, int]:
     """Download `url` through SHA-256 without touching the disk."""
     resp = session.get(url, stream=True, timeout=_TIMEOUT)
     try:
         resp.raise_for_status()
         digest = hashlib.sha256()
-        total = 0
-        for chunk in resp.iter_content(chunk_size=_CHUNK_SIZE):
-            if chunk:
-                digest.update(chunk)
-                total += len(chunk)
+        total = _consume_stream(resp, digest.update, "hash comparison")
         return digest.hexdigest(), total
     finally:
-        resp.close()
+        _close_quietly(resp)
 
 
 def _server_hash_matches(
@@ -467,18 +525,18 @@ def _build_session(cookies_path: Path) -> requests.Session:
 def _stream_to_file(session: requests.Session, url: str, dest: Path) -> tuple[int, int]:
     """Stream `url` into `dest`; return (bytes written, Content-Length or 0)."""
     resp = session.get(url, stream=True, timeout=_TIMEOUT)
-    resp.raise_for_status()
     try:
-        content_length = int(resp.headers.get("Content-Length") or 0)
-    except (TypeError, ValueError):
-        content_length = 0
-    written = 0
-    with dest.open("wb") as fh:
-        for chunk in resp.iter_content(chunk_size=_CHUNK_SIZE):
-            if chunk:
-                fh.write(chunk)
-                written += len(chunk)
-    return written, content_length
+        resp.raise_for_status()
+        try:
+            content_length = int(resp.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            content_length = 0
+        written = 0
+        with dest.open("wb") as fh:
+            written = _consume_stream(resp, fh.write, "download")
+        return written, content_length
+    finally:
+        _close_quietly(resp)
 
 
 def _url_candidates(item: MediaItem) -> list[str]:
@@ -503,9 +561,33 @@ def _download_to_file(session: requests.Session, item: MediaItem, dest: Path) ->
     for url in _url_candidates(item):
         try:
             return _stream_to_file(session, url, dest)
+        except DownloadTooSlow:
+            raise  # the connection works, it is just not moving — retrying won't help
         except Exception as exc:  # noqa: BLE001
             last_error = str(exc)
     raise RuntimeError(last_error)
+
+
+def _free_space(dest_dir: Path) -> int:
+    """Free bytes on the destination volume, or -1 when it cannot be measured."""
+    try:
+        return shutil.disk_usage(str(dest_dir)).free
+    except OSError:
+        return -1
+
+
+def check_destination(dest_dir: Path) -> tuple[bool, str]:
+    """Make sure the destination is usable: writable and not nearly full."""
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return False, f"cannot create {dest_dir}: {exc}"
+    free = _free_space(dest_dir)
+    if free < 0:
+        return True, "free space unknown"
+    if free < _MIN_FREE_BYTES:
+        return False, f"only {free / (1024 ** 3):.2f} GB free in {dest_dir}"
+    return True, f"{free / (1024 ** 3):.2f} GB free in {dest_dir}"
 
 
 def _remote_content_length(session: requests.Session, item: MediaItem) -> int:
@@ -702,6 +784,7 @@ def run_download_job(
 
     done = skipped = errors = 0
     trashed = trash_errors = delete_skipped = compared = 0
+    low_space_warned = False
     meter = _RateMeter()
 
     def _progress_fields() -> dict:
@@ -986,6 +1069,39 @@ def run_download_job(
             if item is _SENTINEL:
                 break
             last_event = time.monotonic()
+
+            # Space is checked before every file: a full disk halfway through a
+            # backup produces truncated files that look like network errors.
+            free = _free_space(dest_dir)
+            if free >= 0:
+                if free < _MIN_FREE_BYTES:
+                    fatal_error = (
+                        f"not enough free space in {dest_dir}: "
+                        f"{free / (1024 ** 3):.2f} GB left, stopped before writing"
+                    )
+                    break
+                if item.size and free < item.size + _SPACE_HEADROOM:
+                    fatal_error = (
+                        f"not enough free space for {item.filename}: needs "
+                        f"{item.size / (1024 ** 2):.0f} MB plus headroom, "
+                        f"{free / (1024 ** 3):.2f} GB left"
+                    )
+                    break
+                if free < _LOW_SPACE_WARN and not low_space_warned:
+                    low_space_warned = True
+                    progress_queue.put({
+                        "phase": "dl",
+                        "done": done,
+                        "enumerated": enumerated_count[0],
+                        "current": "",
+                        "status": f"Low disk space: {free / (1024 ** 3):.2f} GB left in {dest_dir}",
+                        "skipped": skipped,
+                        "errors": errors,
+                        "trashed": trashed,
+                        "delete_skipped": delete_skipped,
+                        "compared": compared,
+                        **_progress_fields(),
+                    })
 
             outcome = download_item(
                 session, item, dest_dir, manifest, double_check=double_check

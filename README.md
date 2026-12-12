@@ -44,6 +44,8 @@ This app works around the restriction by:
 - **Loop-safe listing** — stops when Google repeats a page or a `next_page_id`, so an exhausted library can never turn into an endless run
 - **Sleep prevention** — blocks system sleep/idle via `systemd-inhibit` for the duration of the download
 - **Clean cancellation** — cancel mid-job without leaving partial files
+- **Stalled transfers are dropped** — a connection that trickles below 20 KB/s for a minute is abandoned instead of hanging for hours, and the file is retried on the next run
+- **A full disk stops the run** — free space is checked before every file, so the backup is never filled with truncated images
 
 ---
 
@@ -159,6 +161,18 @@ can still be diagnosed after the window is gone. The file additionally records:
 
 The **Open log** button next to *Cancel* opens the file in the default editor,
 and the first line in the pane shows its path.
+
+### Safety rails
+
+| Rail | Value | What happens |
+|---|---|---|
+| Minimum transfer speed | 20 KB/s over a 60 s window | the file is dropped with `too slow`, nothing partial is kept |
+| Per-file time cap | 1 hour | the transfer is aborted the same way |
+| Read timeout | 60 s of silence | the request fails and the item is retried next run |
+| Free-space floor | 200 MB | the run stops before writing |
+| Per-file headroom | file size + 100 MB | the run stops instead of starting a file that cannot fit |
+| Low-space warning | below 2 GB | one message in the log, work continues |
+| Destination check | before every run | the folder must be creatable, with at least 200 MB free |
 
 ---
 
