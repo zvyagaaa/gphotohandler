@@ -663,6 +663,7 @@ class DownloadOutcome:
     error: str = ""             # hard failure — nothing usable on disk
     throttled: bool = False     # Google answered 403/429/503 for this item
     warning: str = ""           # file saved but not verified
+    repaired: bool = False      # an existing (stale/transcoded) copy was replaced
     content_length: int = 0
     ver: Verification | None = None
 
@@ -682,13 +683,27 @@ def download_item(
     #    versions saved JPEG renditions as .HEIC because "=d" transcodes).
     entry = manifest.get(item.media_key)
     target: Path | None = None
+    repaired = False
     if entry:
         existing = dest_dir / str(entry.get("path") or "")
         try:
             existing_ok = existing.is_file() and existing.stat().st_size > 0
+            local_size = existing.stat().st_size if existing_ok else 0
             recorded_size = int(entry.get("size") or 0)
-            same_size = not recorded_size or existing.stat().st_size == recorded_size
-            if existing_ok and same_size and not rendition_mismatch(existing):
+            same_size = not recorded_size or local_size == recorded_size
+            # A file downloaded by an older version came from "=d", which for a
+            # JPEG is a rendition a few hundred bytes smaller than the original
+            # (EXIF stripped). Google reports the original size, so a mismatch
+            # means the local copy is stale and must be fetched again as "=d-I".
+            # The marker stops a second re-download when the two sizes simply
+            # never agree.
+            stale_size = bool(
+                existing_ok
+                and item.size
+                and not entry.get("api_size_mismatch")
+                and local_size != item.size
+            )
+            if existing_ok and same_size and not stale_size and not rendition_mismatch(existing):
                 size = existing.stat().st_size
                 return DownloadOutcome(
                     rel_path=str(entry["path"]),
@@ -700,9 +715,10 @@ def download_item(
                     ),
                 )
             if existing_ok:
-                # Re-download over the same path instead of leaving a broken or
-                # transcoded file next to its replacement.
+                # Re-download over the same path instead of leaving a broken,
+                # stale or transcoded file next to its replacement.
                 target = existing
+                repaired = stale_size or rendition_mismatch(existing)
         except (OSError, ValueError, TypeError):
             pass
         # Manifest entry exists but the file is missing/truncated — re-download.
@@ -762,17 +778,23 @@ def download_item(
         session=session,
         double_check=double_check,
     )
-    manifest[item.media_key] = {
+    new_entry = {
         "path": rel_path,
         "size": ver.size,
         "sha256": ver.sha256,
         "verified": ver.level,
         "deleted": False,
     }
+    if item.size and not item.is_video and ver.size != item.size:
+        # Google's reported size and the file it serves disagree for this item;
+        # remember it so the next run does not download it again for nothing.
+        new_entry["api_size_mismatch"] = True
+    manifest[item.media_key] = new_entry
     return DownloadOutcome(
         rel_path=rel_path,
         path=dest_path,
         warning="" if ver.ok else ver.reason,
+        repaired=repaired,
         content_length=content_length,
         ver=ver,
     )
@@ -1199,6 +1221,10 @@ def run_download_job(
                     bump("skipped")
                     label = "already on disk" if not outcome.adopted else "adopted from disk"
                     status = f"Skipped ({label}): {outcome.rel_path}"
+                elif outcome.repaired:
+                    bump("done")
+                    status = f"Repaired (fetched the original): {outcome.rel_path}"
+                    _save_manifest_now()
                 else:
                     bump("done")
                     status = f"Downloaded: {outcome.rel_path}"

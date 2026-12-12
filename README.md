@@ -231,6 +231,12 @@ Rules the app follows:
   so the app spends one extra download and lets the SHA-256 comparison decide
   (equal bytes = the local copy *is* what Google stores).
 - If Google reports no size at all, the same hash comparison is required.
+- A local file whose size differs from the size Google reports is treated as
+  **stale**: older versions downloaded `=d`, which for a JPEG is a rendition a
+  few hundred bytes smaller than the original (EXIF stripped). Such a file is
+  re-downloaded once as `=d-I` over itself, verified, and only then deleted —
+  `Repaired (fetched the original)` in the log. A marker in the manifest keeps
+  this from repeating when the two sizes simply never agree.
 - Videos are downloaded as a Google transcode (`=dv`), so the local file is
   **not** the original — deleting them is a separate opt-in checkbox.
 - Deletion goes to the trash, never to permanent deletion.
