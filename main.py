@@ -293,6 +293,15 @@ class App(tk.Tk):
         ttk.Button(ctrl_frame, text="Open log", command=self._on_open_log).pack(
             side="right", padx=4
         )
+        self._workers_var = tk.StringVar(value="3")
+        ttk.Combobox(
+            ctrl_frame,
+            textvariable=self._workers_var,
+            values=["1", "2", "3", "4", "5", "6"],
+            width=3,
+            state="readonly",
+        ).pack(side="right", padx=(4, 2))
+        ttk.Label(ctrl_frame, text="parallel:").pack(side="right", padx=(8, 0))
 
         # ── Progress ──────────────────────────────────────────────────────────
         prog_frame = ttk.LabelFrame(self, text="Progress")
@@ -467,6 +476,10 @@ class App(tk.Tk):
         delete_after = bool(self._delete_after_var.get())
         double_check = bool(self._double_check_var.get())
         delete_videos = bool(self._delete_videos_var.get())
+        try:
+            workers = max(1, min(int(self._workers_var.get()), 6))
+        except (TypeError, ValueError):
+            workers = 1
 
         if delete_after:
             warning = _DELETE_WARNING
@@ -548,7 +561,8 @@ class App(tk.Tk):
             f"run start: source={'album' if is_album else 'all'}, album={album_key or '-'}, "
             f"dates={from_str or '-'}..{to_str or '-'}, media={media_type}, "
             f"delete={delete_after}, delete_videos={delete_videos}, "
-            f"double_check={double_check}, resume_ts={resume_ts}, dest={dest_dir}"
+            f"double_check={double_check}, workers={workers}, "
+            f"resume_ts={resume_ts}, dest={dest_dir}"
         )
         if resume_ts and previous_state:
             self._log_line(
@@ -575,6 +589,7 @@ class App(tk.Tk):
                 "delete_videos": delete_videos,
                 "double_check": double_check,
                 "state_meta": state_meta,
+                "workers": workers,
             },
             daemon=True,
         )

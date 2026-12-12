@@ -762,12 +762,14 @@ def run_download_job(
     delete_videos: bool = False,
     double_check: bool = False,
     state_meta: dict | None = None,
+    workers: int = 1,
 ) -> None:
     """Execute a download job with concurrent enumeration and downloading.
 
-    A producer thread enumerates items via the API as fast as possible while
-    the calling thread downloads them.  This lets the 'seen' counter race
-    ahead of the 'downloaded' counter, as it did before pipelining.
+    A producer thread enumerates items via the API while `workers` threads
+    download, verify and (optionally) delete them. Downloads are network bound,
+    so a few in parallel multiply throughput; every piece of job state
+    (counters, the trash buffer, the resume bookmark) is guarded by a lock.
 
     Progress queue message shapes:
       {"phase": "dl",    "done": int, "enumerated": int,
@@ -779,18 +781,64 @@ def run_download_job(
        "delete_skipped": int, "fatal_error": str|None}
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
-    session = _build_session(cookies_path)
     manifest = _load_manifest(dest_dir)
+    workers = max(1, min(int(workers or 1), 8))
 
-    done = skipped = errors = 0
-    trashed = trash_errors = delete_skipped = compared = 0
-    low_space_warned = False
+    counts = {
+        "done": 0, "skipped": 0, "errors": 0, "trashed": 0,
+        "trash_errors": 0, "delete_skipped": 0, "compared": 0,
+    }
+    counters_lock = threading.Lock()
+    manifest_lock = threading.Lock()      # serialises manifest snapshots
+    trash_lock = threading.RLock()        # one trash conversation at a time
+    meter_lock = threading.Lock()
+    state_lock = threading.Lock()         # resume bookmark
+
+    def bump(key: str, n: int = 1) -> None:
+        with counters_lock:
+            counts[key] += n
+
+    def snap() -> dict:
+        with counters_lock:
+            return dict(counts)
+
+    def _emit(status: str, current: str = "") -> None:
+        s = snap()
+        progress_queue.put({
+            "phase": "dl",
+            "done": s["done"],
+            "enumerated": enumerated_count[0],
+            "current": current,
+            "status": status,
+            "skipped": s["skipped"],
+            "errors": s["errors"],
+            "trashed": s["trashed"],
+            "delete_skipped": s["delete_skipped"],
+            "compared": s["compared"],
+            **_progress_fields(),
+        })
+
+    def _save_manifest_now() -> None:
+        with manifest_lock:
+            _save_manifest(dest_dir, dict(manifest))
+
+    low_space_flagged = [False]
+
+    def _space_warn_once() -> bool:
+        with counters_lock:
+            if low_space_flagged[0]:
+                return False
+            low_space_flagged[0] = True
+            return True
+
     meter = _RateMeter()
 
     def _progress_fields() -> dict:
         """Throughput and ETA for the progress line (cheap, no I/O)."""
-        processed = done + skipped + errors
-        rate = meter.update(processed, time.monotonic())
+        s = snap()
+        processed = s["done"] + s["skipped"] + s["errors"]
+        with meter_lock:
+            rate = meter.update(processed, time.monotonic())
         total = enumerated_count[0]
         eta = (total - processed) / rate if rate > 0 and total > processed else None
         return {"processed": processed, "rate": rate, "eta": eta}
@@ -810,10 +858,11 @@ def run_download_job(
         if not force:
             if state_items_since_save < _STATE_SAVE_EVERY and now - state_saved_at < _STATE_SAVE_SECONDS:
                 return
+        s = snap()
         try:
             payload = {
                 "frontier_ts": int(frontier_ts),
-                "processed": done + skipped + errors,
+                "processed": s["done"] + s["skipped"] + s["errors"],
                 "updated_at": _now_iso(),
                 "meta": state_meta,
             }
@@ -828,15 +877,17 @@ def run_download_job(
     def _note_item(item: MediaItem) -> None:
         """Track the oldest processed date and persist progress now and then."""
         nonlocal frontier_ts, state_items_since_save
-        ts = int(item.creation_timestamp or 0)
-        if ts:
-            frontier_ts = ts if frontier_ts is None else min(frontier_ts, ts)
-        state_items_since_save += 1
-        _save_state()
-    # Mutable so the producer thread can update it and the consumer can read it.
+        with state_lock:
+            ts = int(item.creation_timestamp or 0)
+            if ts:
+                frontier_ts = ts if frontier_ts is None else min(frontier_ts, ts)
+            state_items_since_save += 1
+            _save_state()
+    # Mutable so the producer thread can update it and the workers can read it.
     enumerated_count: list[int] = [0]
     producer_error: list[str] = []
-    fatal_error: str | None = None
+    fatal_errors: list[str] = []
+    stop_event = threading.Event()
 
     # Deletion state (only used when delete_after is on).
     trash_client = None
@@ -844,9 +895,8 @@ def run_download_job(
     consecutive_trash_failures = 0
     deletion_disabled = ""
 
-    def _flush_trash(reason: str = "") -> None:
-        nonlocal trashed, trash_errors, trash_client, consecutive_trash_failures
-        nonlocal deletion_disabled
+    def _flush_trash_locked() -> None:
+        nonlocal trash_client, consecutive_trash_failures, deletion_disabled
 
         if not trash_buffer or deletion_disabled:
             return
@@ -891,8 +941,8 @@ def run_download_job(
                 failed += 1
 
         _append_trash_log(dest_dir, log_lines)
-        trashed += moved
-        trash_errors += failed
+        bump("trashed", moved)
+        bump("trash_errors", failed)
 
         if failed and not moved:
             consecutive_trash_failures += 1
@@ -911,8 +961,11 @@ def run_download_job(
             "reason": deletion_disabled or detail,
         })
 
-    def _maybe_delete(item: MediaItem, outcome: DownloadOutcome) -> None:
-        nonlocal delete_skipped, compared
+    def _flush_trash() -> None:
+        with trash_lock:
+            _flush_trash_locked()
+
+    def _maybe_delete(item: MediaItem, outcome: DownloadOutcome, session: requests.Session) -> None:
         if not delete_after or deletion_disabled:
             return
         if not outcome.rel_path or outcome.path is None or outcome.error:
@@ -938,22 +991,10 @@ def run_download_job(
         if not content_length and (item.is_video or not item.size):
             content_length = _remote_content_length(session, item)
 
-        def _announce_compare() -> None:
-            progress_queue.put({
-                "phase": "dl", "done": done, "enumerated": enumerated_count[0],
-                "current": outcome.rel_path,
-                "status": f"Comparing SHA-256 with Google: {outcome.rel_path}",
-                "skipped": skipped, "errors": errors,
-                "trashed": trashed, "delete_skipped": delete_skipped,
-                "compared": compared,
-                **_progress_fields(),
-            })
-
         def _run_verify(compare: bool) -> Verification:
-            nonlocal compared
             if compare:
-                compared += 1
-                _announce_compare()
+                bump("compared")
+                _emit(f"Comparing SHA-256 with Google: {outcome.rel_path}", outcome.rel_path)
             return verify_file(
                 outcome.path,
                 item,
@@ -974,17 +1015,8 @@ def run_download_job(
 
         blocker = deletion_blocker(ver, item)
         if blocker:
-            delete_skipped += 1
-            progress_queue.put({
-                "phase": "dl",
-                "done": done, "enumerated": enumerated_count[0],
-                "current": outcome.rel_path,
-                "status": f"Kept on Google — {outcome.rel_path}: {blocker}",
-                "skipped": skipped, "errors": errors,
-                "trashed": trashed, "delete_skipped": delete_skipped,
-                "compared": compared,
-                **_progress_fields(),
-            })
+            bump("delete_skipped")
+            _emit(f"Kept on Google — {outcome.rel_path}: {blocker}", outcome.rel_path)
             return
 
         entry = dict(entry)
@@ -996,9 +1028,10 @@ def run_download_job(
             "deleted": False,
         })
         manifest[item.media_key] = entry
-        trash_buffer.append(item)
-        if len(trash_buffer) >= _TRASH_BATCH:
-            _flush_trash()
+        with trash_lock:
+            trash_buffer.append(item)
+            if len(trash_buffer) >= _TRASH_BATCH:
+                _flush_trash_locked()
 
     _SENTINEL = object()
     item_queue: queue.Queue = queue.Queue()  # unbounded — MediaItem objects are tiny
@@ -1006,7 +1039,7 @@ def run_download_job(
     def _producer() -> None:
         try:
             for item in items:
-                if cancel_event.is_set():
+                if cancel_event.is_set() or stop_event.is_set():
                     break
                 item_queue.put(item)
                 enumerated_count[0] += 1
@@ -1025,129 +1058,110 @@ def run_download_job(
                 "enumerated": enumerated_count[0],
             })
         finally:
-            item_queue.put(_SENTINEL)
+            # One sentinel per worker, so every one of them can stop.
+            for _ in range(workers):
+                item_queue.put(_SENTINEL)
 
-    producer_thread = threading.Thread(target=_producer, daemon=True)
+    producer_thread = threading.Thread(target=_producer, name="enumerator", daemon=True)
     producer_thread.start()
 
-    last_event = time.monotonic()
-    last_idle_note = 0
-    try:
-        while True:
-            if cancel_event.is_set():
-                break
-            try:
-                item = item_queue.get(timeout=0.5)
-            except queue.Empty:
-                if not producer_thread.is_alive():
-                    # The producer finished (or crashed) without leaving the
-                    # sentinel; nothing more will ever arrive.
+    def _stop_with(reason: str) -> None:
+        if not fatal_errors:
+            fatal_errors.append(reason)
+        stop_event.set()
+
+    def _worker(index: int) -> None:
+        """Pull items, download/verify them and keep the job state in sync."""
+        session = _build_session(cookies_path)
+        last_event = time.monotonic()
+        last_idle_note = 0
+        try:
+            while True:
+                if cancel_event.is_set() or stop_event.is_set():
                     break
-                idle = time.monotonic() - last_event
-                if idle > _IDLE_TIMEOUT:
-                    fatal_error = (
-                        f"enumeration stopped responding for {int(idle)} s — "
-                        f"job aborted, {done} file(s) downloaded"
-                    )
+                try:
+                    item = item_queue.get(timeout=0.5)
+                except queue.Empty:
+                    if not producer_thread.is_alive() and item_queue.empty():
+                        # The producer is gone and nothing is left to pick up.
+                        break
+                    idle = time.monotonic() - last_event
+                    if idle > _IDLE_TIMEOUT:
+                        _stop_with(
+                            f"enumeration stopped responding for {int(idle)} s — "
+                            f"job aborted, {snap()['done']} file(s) downloaded"
+                        )
+                        break
+                    if index == 0 and idle > _IDLE_NOTE_AFTER and int(idle) // _IDLE_NOTE_AFTER != last_idle_note:
+                        last_idle_note = int(idle) // _IDLE_NOTE_AFTER
+                        _emit(f"Waiting for the library listing… ({int(idle)} s without new items)")
+                    continue
+                if item is _SENTINEL:
                     break
-                if idle > _IDLE_NOTE_AFTER and int(idle) // _IDLE_NOTE_AFTER != last_idle_note:
-                    last_idle_note = int(idle) // _IDLE_NOTE_AFTER
-                    progress_queue.put({
-                        "phase": "dl",
-                        "done": done,
-                        "enumerated": enumerated_count[0],
-                        "current": "",
-                        "status": f"Waiting for the library listing… ({int(idle)} s without new items)",
-                        "skipped": skipped,
-                        "errors": errors,
-                        "trashed": trashed,
-                        "delete_skipped": delete_skipped,
-                        "compared": compared,
-                        **_progress_fields(),
-                    })
-                continue
-            if item is _SENTINEL:
-                break
-            last_event = time.monotonic()
+                last_event = time.monotonic()
 
-            # Space is checked before every file: a full disk halfway through a
-            # backup produces truncated files that look like network errors.
-            free = _free_space(dest_dir)
-            if free >= 0:
-                if free < _MIN_FREE_BYTES:
-                    fatal_error = (
-                        f"not enough free space in {dest_dir}: "
-                        f"{free / (1024 ** 3):.2f} GB left, stopped before writing"
-                    )
-                    break
-                if item.size and free < item.size + _SPACE_HEADROOM:
-                    fatal_error = (
-                        f"not enough free space for {item.filename}: needs "
-                        f"{item.size / (1024 ** 2):.0f} MB plus headroom, "
-                        f"{free / (1024 ** 3):.2f} GB left"
-                    )
-                    break
-                if free < _LOW_SPACE_WARN and not low_space_warned:
-                    low_space_warned = True
-                    progress_queue.put({
-                        "phase": "dl",
-                        "done": done,
-                        "enumerated": enumerated_count[0],
-                        "current": "",
-                        "status": f"Low disk space: {free / (1024 ** 3):.2f} GB left in {dest_dir}",
-                        "skipped": skipped,
-                        "errors": errors,
-                        "trashed": trashed,
-                        "delete_skipped": delete_skipped,
-                        "compared": compared,
-                        **_progress_fields(),
-                    })
+                # Space is checked before every file: a full disk halfway
+                # through a backup produces truncated files that look like
+                # network errors.
+                free = _free_space(dest_dir)
+                if free >= 0:
+                    if free < _MIN_FREE_BYTES:
+                        _stop_with(
+                            f"not enough free space in {dest_dir}: "
+                            f"{free / (1024 ** 3):.2f} GB left, stopped before writing"
+                        )
+                        break
+                    if item.size and free < item.size + _SPACE_HEADROOM:
+                        _stop_with(
+                            f"not enough free space for {item.filename}: needs "
+                            f"{item.size / (1024 ** 2):.0f} MB plus headroom, "
+                            f"{free / (1024 ** 3):.2f} GB left"
+                        )
+                        break
+                    if free < _LOW_SPACE_WARN and _space_warn_once():
+                        _emit(f"Low disk space: {free / (1024 ** 3):.2f} GB left in {dest_dir}")
 
-            outcome = download_item(
-                session, item, dest_dir, manifest, double_check=double_check
-            )
+                outcome = download_item(
+                    session, item, dest_dir, manifest, double_check=double_check
+                )
 
-            if outcome.error:
-                errors += 1
-                status = f"ERROR — {outcome.rel_path}: {outcome.error}"
-            elif outcome.warning:
-                done += 1
-                verb = "Adopted from disk" if outcome.adopted else "Downloaded"
-                status = f"{verb}, NOT verified: {outcome.rel_path} — {outcome.warning}"
-                _save_manifest(dest_dir, manifest)
-            elif outcome.skipped:
-                skipped += 1
-                label = "already on disk" if not outcome.adopted else "adopted from disk"
-                status = f"Skipped ({label}): {outcome.rel_path}"
-            else:
-                done += 1
-                status = f"Downloaded: {outcome.rel_path}"
-                _save_manifest(dest_dir, manifest)
+                if outcome.error:
+                    bump("errors")
+                    status = f"ERROR — {outcome.rel_path}: {outcome.error}"
+                elif outcome.warning:
+                    bump("done")
+                    verb = "Adopted from disk" if outcome.adopted else "Downloaded"
+                    status = f"{verb}, NOT verified: {outcome.rel_path} — {outcome.warning}"
+                    _save_manifest_now()
+                elif outcome.skipped:
+                    bump("skipped")
+                    label = "already on disk" if not outcome.adopted else "adopted from disk"
+                    status = f"Skipped ({label}): {outcome.rel_path}"
+                else:
+                    bump("done")
+                    status = f"Downloaded: {outcome.rel_path}"
+                    _save_manifest_now()
 
-            _maybe_delete(item, outcome)
-            _note_item(item)
+                _maybe_delete(item, outcome, session)
+                _note_item(item)
+                _emit(status, outcome.rel_path)
+        except Exception as exc:  # noqa: BLE001
+            _stop_with(f"worker {index + 1} failed: {exc}")
 
-            progress_queue.put({
-                "phase": "dl",
-                "done": done,
-                "enumerated": enumerated_count[0],
-                "current": outcome.rel_path,
-                "status": status,
-                "skipped": skipped,
-                "errors": errors,
-                "trashed": trashed,
-                "delete_skipped": delete_skipped,
-                "compared": compared,
-                **_progress_fields(),
-            })
-    except Exception as exc:  # noqa: BLE001
-        fatal_error = str(exc)
+    worker_threads = [
+        threading.Thread(target=_worker, args=(i,), name=f"worker-{i + 1}", daemon=True)
+        for i in range(workers)
+    ]
+    for thread in worker_threads:
+        thread.start()
+    for thread in worker_threads:
+        thread.join()
 
     try:
         producer_thread.join(timeout=5)
 
-        if producer_error and not fatal_error:
-            fatal_error = f"Enumeration error: {producer_error[0]}"
+        if producer_error and not fatal_errors:
+            fatal_errors.append(f"Enumeration error: {producer_error[0]}")
 
         # Pending deletions are only flushed on a clean finish: if the user
         # cancelled, leave the remaining originals untouched on the server.
@@ -1155,24 +1169,26 @@ def run_download_job(
             _flush_trash()
 
         if state_meta is not None:
-            if cancel_event.is_set() or fatal_error:
+            if cancel_event.is_set() or fatal_errors:
                 _save_state(force=True)  # interrupted — keep the bookmark
             else:
                 clear_resume_state(dest_dir)  # finished — nothing left to resume
     except Exception as exc:  # noqa: BLE001 — a cleanup error must not hang the UI
-        fatal_error = fatal_error or f"cleanup failed: {exc}"
+        if not fatal_errors:
+            fatal_errors.append(f"cleanup failed: {exc}")
 
-    _save_manifest(dest_dir, manifest)
+    _save_manifest_now()
+    final = snap()
     progress_queue.put({
         "phase": "done",
         "cancelled": cancel_event.is_set(),
-        "done": done,
-        "skipped": skipped,
-        "errors": errors,
-        "trashed": trashed,
-        "trash_errors": trash_errors,
-        "delete_skipped": delete_skipped,
-        "compared": compared,
+        "done": final["done"],
+        "skipped": final["skipped"],
+        "errors": final["errors"],
+        "trashed": final["trashed"],
+        "trash_errors": final["trash_errors"],
+        "delete_skipped": final["delete_skipped"],
+        "compared": final["compared"],
         "deletion_disabled": deletion_disabled,
-        "fatal_error": fatal_error,
+        "fatal_error": fatal_errors[0] if fatal_errors else None,
     })

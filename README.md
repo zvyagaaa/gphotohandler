@@ -41,6 +41,7 @@ This app works around the restriction by:
 - **Resume support** — interrupted downloads pick up where they left off
 - **Resume after a crash or a closed window too** — the last processed date is saved, so a restart lists the library from that point instead of re-walking 50k items
 - **Pipelined** — downloading starts immediately while the library is still being enumerated
+- **Parallel downloads** — 1 to 6 files at once (`parallel:` in the toolbar, default 3); the listing and the trash calls stay sequential
 - **Loop-safe listing** — stops when Google repeats a page or a `next_page_id`, so an exhausted library can never turn into an endless run
 - **Sleep prevention** — blocks system sleep/idle via `systemd-inhibit` for the duration of the download
 - **Clean cancellation** — cancel mid-job without leaving partial files
@@ -126,6 +127,23 @@ The session is saved to `~/.gphotohandler/` and reused on future runs. You only 
 | **Destination Folder** | Where files will be saved; organised into `YYYY/YYYY-MM/` subfolders automatically |
 
 Hit **Start Download** — progress is shown live. Click **Cancel** to stop cleanly.
+
+### Parallel downloads
+
+The `parallel:` box next to *Cancel* sets how many files are transferred at the
+same time (1–6, default 3). Only the transfers are parallel:
+
+- the library listing stays sequential — one page at a time, with the guards
+  described above;
+- trash calls stay sequential and batched (50 per call), so an item can never
+  be sent to the trash twice;
+- the manifest and the resume bookmark are written under a lock, so two workers
+  cannot corrupt them.
+
+More parallel downloads mean faster backup and a higher chance of Google
+answering with 429/403. If the log starts filling with `ERROR … 403`, drop the
+number instead of fighting it: the remaining files will be retried on the next
+run.
 
 ### Resuming an interrupted run
 
@@ -307,7 +325,7 @@ the first frame, not the video — so they keep using `=dv`.
 ## Known limitations
 
 - **`gpwc` is reverse-engineered** — the batchexecute RPC IDs could change if Google redeploys. If enumeration silently returns zero items after a Google update, check for a [new release of gpwc](https://github.com/xob0t/google_photos_web_client).
-- **Sequential downloads** — one file at a time. This is intentional to reduce the chance of rate-limiting or bot detection. Very large libraries will take a long time.
+- **Parallel downloads are a trade-off** — several files at once is much faster, but it is also the most likely way to attract rate-limiting or bot detection. The listing and the trash calls stay sequential; only the file transfers are parallel. Start at 3 and back off if you see repeated errors.
 - **Session expiry** — cookies last a few months. If you get a connection error, click *Login / Re-authenticate*.
 - **Video originals** — the `=dv` download is a high-quality re-encode, not always the raw original file. For guaranteed originals, use Google Takeout manually.
 - **Verification is not a server-side hash** — Google's web API never returns a hash of the stored file, so a download is checked against the size Google reports, the HTTP `Content-Length`, the file signature, and (optionally) a second download. If you need to be certain before deleting, enable the SHA-256 double check.

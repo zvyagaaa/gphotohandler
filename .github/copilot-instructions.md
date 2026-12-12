@@ -26,7 +26,8 @@ python main.py
 
 - **Main thread**: Tkinter event loop only — never block it.
 - **Auth / album fetch / download job**: Daemon threads; results surfaced via callbacks or `progress_queue`.
-- **Inside `run_download_job`**: producer thread (enumeration) + consumer thread (downloads) share an `item_queue`; use the `_SENTINEL` object to signal end of enumeration.
+- **Inside `run_download_job`**: one producer thread (enumeration) plus `workers` download threads (1–6) share an `item_queue`; the producer puts one `_SENTINEL` per worker so all of them stop. Each worker owns its `requests.Session` (sessions are not thread-safe).
+- **Shared job state is guarded**: counters live in a dict behind `counters_lock` (`bump()` / `snap()`), manifest writes are snapshotted under `manifest_lock`, the trash buffer and every trash call are serialised by `trash_lock`, and the resume bookmark by `state_lock`. Never mutate counters with `+=` directly.
 - **Cancellation**: check `cancel_event.is_set()` in all loops; never use `thread.kill()`.
 - **UI updates from threads**: always use `self.after(0, callback)`, never direct widget writes.
 
