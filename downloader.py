@@ -226,6 +226,10 @@ class Verification:
     reason: str = ""
     sha256: str = ""
     size: int = 0
+    # True when Google's reported size disagrees with the file we have. Not
+    # fatal by itself: it means the reported number describes another rendition,
+    # so the hash comparison has to decide.
+    size_mismatch: bool = False
 
 
 def _stream_sha256(session: requests.Session, url: str) -> tuple[str, int]:
@@ -303,6 +307,7 @@ def verify_file(
         )
 
     level = ""
+    size_mismatch = False
     if content_length:
         if content_length != size:
             return Verification(
@@ -311,19 +316,29 @@ def verify_file(
         level = "content-length"
 
     if item.size and not item.is_video:
-        if size != item.size:
-            return Verification(
-                False, "", f"local size {size} != Google size {item.size}", sha, size
-            )
-        level = "size"
+        if size == item.size:
+            level = "size"
+        else:
+            # Google's number and the file on disk disagree. For re-encoded or
+            # edited items the reported size can describe a different rendition
+            # than the one =d serves, so this is not fatal on its own — the
+            # hash comparison below decides.
+            size_mismatch = True
 
     if double_check and session is not None:
         ok, reason = _server_hash_matches(session, item, sha, size)
         if not ok:
-            return Verification(False, "", reason, sha, size)
+            return Verification(False, "", reason, sha, size, size_mismatch)
         level = "hash"
+    elif size_mismatch:
+        return Verification(
+            False, "",
+            f"local size {size} != Google size {item.size}; "
+            f"a SHA-256 comparison with a fresh download is required",
+            sha, size, True,
+        )
 
-    return Verification(True, level, "", sha, size)
+    return Verification(True, level, "", sha, size, size_mismatch)
 
 
 def deletion_blocker(ver: Verification, item: MediaItem) -> str:
@@ -657,7 +672,7 @@ def run_download_job(
         if not content_length and (item.is_video or not item.size):
             content_length = _remote_content_length(session, item)
 
-        if compare_with_google:
+        def _announce_compare() -> None:
             progress_queue.put({
                 "phase": "dl", "done": done, "enumerated": enumerated_count[0],
                 "current": outcome.rel_path,
@@ -666,14 +681,27 @@ def run_download_job(
                 "trashed": trashed, "delete_skipped": delete_skipped,
             })
 
-        ver = verify_file(
-            outcome.path,
-            item,
-            content_length=content_length,
-            session=session,
-            double_check=compare_with_google,
-            reference_sha256=reference_sha,
-        )
+        def _run_verify(compare: bool) -> Verification:
+            if compare:
+                _announce_compare()
+            return verify_file(
+                outcome.path,
+                item,
+                content_length=content_length,
+                session=session,
+                double_check=compare,
+                reference_sha256=reference_sha,
+            )
+
+        ver = _run_verify(compare_with_google)
+        if ver.size_mismatch and not ver.ok and not compare_with_google:
+            # Google's reported size does not describe the file that =d serves
+            # (re-encoded or edited item). Spend one download to compare hashes
+            # instead of giving up: equal bytes still prove the local copy is
+            # exactly what Google stores.
+            compare_with_google = True
+            ver = _run_verify(True)
+
         blocker = deletion_blocker(ver, item)
         if blocker:
             delete_skipped += 1

@@ -151,8 +151,11 @@ checkbox only extends that check to items downloaded in the same run.
 Rules the app follows:
 
 - Every failed check keeps the item on Google and logs the reason.
-- Photos must match the size Google reports. If Google reports no size, the
-  item is not deleted unless a hash comparison with a fresh download passes.
+- Photos normally have to match the size Google reports. When the stored file
+  was re-encoded or edited, the reported size describes a different rendition,
+  so the app spends one extra download and lets the SHA-256 comparison decide
+  (equal bytes = the local copy *is* what Google stores).
+- If Google reports no size at all, the same hash comparison is required.
 - Videos are downloaded as a Google transcode (`=dv`), so the local file is
   **not** the original — deleting them is a separate opt-in checkbox.
 - Deletion goes to the trash, never to permanent deletion.
