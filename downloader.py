@@ -703,6 +703,34 @@ class DownloadOutcome:
     ver: Verification | None = None
 
 
+def _claim_path(
+    candidate: Path,
+    dest_dir: Path,
+    media_key: str,
+    path_owner: dict[str, str] | None,
+) -> Path:
+    """Make sure a file path belongs to exactly one media_key.
+
+    Two different items can end up with the same file name (the same photo
+    uploaded twice, or an adopted file matched twice). Downloading both into one
+    path makes two workers fight over the same .part file — which is exactly how
+    WinError 32/2/5 showed up in the logs — so the second item gets its own name.
+    """
+    if path_owner is None:
+        return candidate
+    stem, ext = candidate.stem, candidate.suffix
+    attempt = candidate
+    for _ in range(5):
+        rel = attempt.relative_to(dest_dir).as_posix()
+        owner = path_owner.get(rel)
+        if owner in (None, media_key):
+            path_owner[rel] = media_key
+            return attempt
+        attempt = attempt.with_name(f"{stem}_{media_key[:8]}{ext}")
+        stem = attempt.stem
+    return attempt
+
+
 def download_item(
     session: requests.Session,
     item: MediaItem,
@@ -711,6 +739,7 @@ def download_item(
     *,
     double_check: bool = False,
     on_throttle: Callable[[], None] | None = None,
+    path_owner: dict[str, str] | None = None,
 ) -> DownloadOutcome:
     """Download and verify one media item (or reuse a verified local copy)."""
     # 1. Manifest hit — skip by media_key, but re-download a damaged file or a
@@ -752,7 +781,7 @@ def download_item(
             if existing_ok:
                 # Re-download over the same path instead of leaving a broken,
                 # stale or transcoded file next to its replacement.
-                target = existing
+                target = _claim_path(existing, dest_dir, item.media_key, path_owner)
                 repaired = stale_size or rendition_mismatch(existing)
         except (OSError, ValueError, TypeError):
             pass
@@ -786,6 +815,7 @@ def download_item(
         folder = _date_subdir(dest_dir, item.creation_timestamp)
         folder.mkdir(parents=True, exist_ok=True)
         target = _unique_path(folder, item.filename, item.media_key)
+    target = _claim_path(target, dest_dir, item.media_key, path_owner)
     dest_path = target
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     rel_path = dest_path.relative_to(dest_dir).as_posix()
@@ -976,6 +1006,26 @@ def run_download_job(
     producer_error: list[str] = []
     fatal_errors: list[str] = []
     stop_event = threading.Event()
+
+    # Which media_key owns which file path. Two items sharing one path used to
+    # make two workers write the same .part and then fight over the rename
+    # (WinError 32/2/5 in the logs), so the manifest is pre-flighted.
+    path_owner: dict[str, str] = {}
+    shared_paths = 0
+    for key, entry in manifest.items():
+        recorded = entry.get("path") if isinstance(entry, dict) else None
+        if not recorded:
+            continue
+        owner = path_owner.get(recorded)
+        if owner is None:
+            path_owner[recorded] = key
+        elif owner != key:
+            shared_paths += 1
+    if shared_paths:
+        _emit(
+            f"{shared_paths} manifest entries share a file path with another item — "
+            f"they will be saved under separate names"
+        )
 
     # Adaptive concurrency: Google answers 403/429 when it has had enough, and
     # the right reaction is to back off, not to hammer harder.
@@ -1262,7 +1312,7 @@ def run_download_job(
                 _wait_out_pause()
                 outcome = download_item(
                     session, item, dest_dir, manifest, double_check=double_check,
-                    on_throttle=_note_throttled,
+                    on_throttle=_note_throttled, path_owner=path_owner,
                 )
 
                 if outcome.error:
