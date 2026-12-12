@@ -79,6 +79,9 @@ _SPACE_HEADROOM = 100 * 1024 * 1024       # keep this much free on top of a file
 _MIN_FREE_BYTES = 200 * 1024 * 1024       # below this we stop the run
 _LOW_SPACE_WARN = 2 * 1024 * 1024 * 1024  # below this we warn once
 
+_THROTTLE_STRIKES = 3     # 403/429 answers before slowing down
+_THROTTLE_PAUSE = 30.0    # seconds to wait when Google pushes back
+
 _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -555,8 +558,17 @@ def _url_candidates(item: MediaItem) -> list[str]:
     return [item.base_url + "=d-I", item.base_url + "=d"]
 
 
-def _download_to_file(session: requests.Session, item: MediaItem, dest: Path) -> tuple[int, int]:
-    """Stream the best available rendition of `item` into `dest`."""
+def _download_to_file(
+    session: requests.Session,
+    item: MediaItem,
+    dest: Path,
+    on_throttle: Callable[[], None] | None = None,
+) -> tuple[int, int]:
+    """Stream the best available rendition of `item` into `dest`.
+
+    A 403/429 on one URL is still a signal even when the next candidate works,
+    so `on_throttle` is called for every throttled answer.
+    """
     last_error = "no download url"
     for url in _url_candidates(item):
         try:
@@ -564,8 +576,20 @@ def _download_to_file(session: requests.Session, item: MediaItem, dest: Path) ->
         except DownloadTooSlow:
             raise  # the connection works, it is just not moving — retrying won't help
         except Exception as exc:  # noqa: BLE001
+            if _looks_throttled(exc) and on_throttle is not None:
+                on_throttle()
             last_error = str(exc)
     raise RuntimeError(last_error)
+
+
+def _looks_throttled(exc: BaseException) -> bool:
+    """True when Google answered with a rate-limit / refusal status."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status in (403, 429, 500, 502, 503, 504):
+        return True
+    text = str(exc)
+    return any(code in text for code in (" 403 ", " 429 ", " 503 "))
 
 
 def _free_space(dest_dir: Path) -> int:
@@ -637,6 +661,7 @@ class DownloadOutcome:
     skipped: bool = False       # already on disk, nothing fetched
     adopted: bool = False       # recognised on disk without a manifest entry
     error: str = ""             # hard failure — nothing usable on disk
+    throttled: bool = False     # Google answered 403/429/503 for this item
     warning: str = ""           # file saved but not verified
     content_length: int = 0
     ver: Verification | None = None
@@ -649,6 +674,7 @@ def download_item(
     manifest: dict[str, dict],
     *,
     double_check: bool = False,
+    on_throttle: Callable[[], None] | None = None,
 ) -> DownloadOutcome:
     """Download and verify one media item (or reuse a verified local copy)."""
     # 1. Manifest hit — skip by media_key, but re-download a damaged file or a
@@ -715,10 +741,13 @@ def download_item(
     part = dest_path.with_name(dest_path.name + ".part")
 
     try:
-        written, content_length = _download_to_file(session, item, part)
+        written, content_length = _download_to_file(
+            session, item, part, on_throttle=on_throttle
+        )
     except Exception as exc:  # noqa: BLE001
         part.unlink(missing_ok=True)
-        return DownloadOutcome(rel_path=item.filename, error=str(exc))
+        return DownloadOutcome(rel_path=item.filename, error=str(exc),
+                               throttled=_looks_throttled(exc))
 
     if written <= 0:
         part.unlink(missing_ok=True)
@@ -786,7 +815,7 @@ def run_download_job(
 
     counts = {
         "done": 0, "skipped": 0, "errors": 0, "trashed": 0,
-        "trash_errors": 0, "delete_skipped": 0, "compared": 0,
+        "trash_errors": 0, "delete_skipped": 0, "compared": 0, "throttled": 0,
     }
     counters_lock = threading.Lock()
     manifest_lock = threading.Lock()      # serialises manifest snapshots
@@ -815,6 +844,7 @@ def run_download_job(
             "trashed": s["trashed"],
             "delete_skipped": s["delete_skipped"],
             "compared": s["compared"],
+            "throttled": s["throttled"],
             **_progress_fields(),
         })
 
@@ -888,6 +918,33 @@ def run_download_job(
     producer_error: list[str] = []
     fatal_errors: list[str] = []
     stop_event = threading.Event()
+
+    # Adaptive concurrency: Google answers 403/429 when it has had enough, and
+    # the right reaction is to back off, not to hammer harder.
+    parallel_limit = [workers]
+    throttle_lock = threading.Lock()
+    throttle_strikes = [0]
+    pause_until = [0.0]
+
+    def _wait_out_pause() -> None:
+        while True:
+            remaining = pause_until[0] - time.monotonic()
+            if remaining <= 0 or cancel_event.is_set() or stop_event.is_set():
+                return
+            time.sleep(min(1.0, remaining))
+
+    def _note_throttled() -> None:
+        with throttle_lock:
+            bump("throttled")
+            strikes = throttle_strikes[0] = throttle_strikes[0] + 1
+            if strikes % _THROTTLE_STRIKES == 0:
+                pause_until[0] = time.monotonic() + _THROTTLE_PAUSE
+                if parallel_limit[0] > 1:
+                    parallel_limit[0] = max(1, parallel_limit[0] // 2)
+                _emit(
+                    f"Google is throttling — pausing {_THROTTLE_PAUSE:g} s and "
+                    f"reducing parallel downloads to {parallel_limit[0]}"
+                )
 
     # Deletion state (only used when delete_after is on).
     trash_client = None
@@ -1079,6 +1136,9 @@ def run_download_job(
             while True:
                 if cancel_event.is_set() or stop_event.is_set():
                     break
+                if index >= parallel_limit[0]:
+                    # Concurrency was lowered after Google pushed back.
+                    break
                 try:
                     item = item_queue.get(timeout=0.5)
                 except queue.Empty:
@@ -1121,8 +1181,10 @@ def run_download_job(
                     if free < _LOW_SPACE_WARN and _space_warn_once():
                         _emit(f"Low disk space: {free / (1024 ** 3):.2f} GB left in {dest_dir}")
 
+                _wait_out_pause()
                 outcome = download_item(
-                    session, item, dest_dir, manifest, double_check=double_check
+                    session, item, dest_dir, manifest, double_check=double_check,
+                    on_throttle=_note_throttled,
                 )
 
                 if outcome.error:
@@ -1189,6 +1251,7 @@ def run_download_job(
         "trash_errors": final["trash_errors"],
         "delete_skipped": final["delete_skipped"],
         "compared": final["compared"],
+        "throttled": final["throttled"],
         "deletion_disabled": deletion_disabled,
         "fatal_error": fatal_errors[0] if fatal_errors else None,
     })

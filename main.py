@@ -297,7 +297,7 @@ class App(tk.Tk):
         ttk.Combobox(
             ctrl_frame,
             textvariable=self._workers_var,
-            values=["1", "2", "3", "4", "5", "6"],
+            values=["1", "2", "3", "4", "5", "6", "7", "8"],
             width=3,
             state="readonly",
         ).pack(side="right", padx=(4, 2))
@@ -477,7 +477,7 @@ class App(tk.Tk):
         double_check = bool(self._double_check_var.get())
         delete_videos = bool(self._delete_videos_var.get())
         try:
-            workers = max(1, min(int(self._workers_var.get()), 6))
+            workers = max(1, min(int(self._workers_var.get()), 8))
         except (TypeError, ValueError):
             workers = 1
 

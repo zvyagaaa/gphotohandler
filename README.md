@@ -131,7 +131,7 @@ Hit **Start Download** — progress is shown live. Click **Cancel** to stop clea
 ### Parallel downloads
 
 The `parallel:` box next to *Cancel* sets how many files are transferred at the
-same time (1–6, default 3). Only the transfers are parallel:
+same time (1–8, default 3). Only the transfers are parallel:
 
 - the library listing stays sequential — one page at a time, with the guards
   described above;
@@ -140,10 +140,16 @@ same time (1–6, default 3). Only the transfers are parallel:
 - the manifest and the resume bookmark are written under a lock, so two workers
   cannot corrupt them.
 
-More parallel downloads mean faster backup and a higher chance of Google
-answering with 429/403. If the log starts filling with `ERROR … 403`, drop the
-number instead of fighting it: the remaining files will be retried on the next
-run.
+Google answers `403`/`429` when it has had enough. Every such answer is counted
+— even when the fallback URL then succeeds — and after three of them the app
+pauses for 30 seconds and halves the parallelism:
+
+```
+Google is throttling — pausing 30 s and reducing parallel downloads to 2
+```
+
+It never goes below one worker, and everything that failed is retried on the
+next run.
 
 ### Resuming an interrupted run
 
