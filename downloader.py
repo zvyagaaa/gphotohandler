@@ -93,6 +93,41 @@ class DownloadTooSlow(RuntimeError):
     """The transfer stalled or trickled below the accepted speed."""
 
 
+_RENAME_ATTEMPTS = 12
+_RENAME_BASE_DELAY = 0.25  # seconds, growing linearly -> ~10 s in total
+
+
+def _replace_with_retry(
+    src: Path,
+    dst: Path,
+    attempts: int = _RENAME_ATTEMPTS,
+    base_delay: float = _RENAME_BASE_DELAY,
+) -> None:
+    """Rename src over dst, waiting out a temporary lock.
+
+    On Windows a rename fails with WinError 32/5 whenever *anything* holds the
+    source or the target open — the search indexer, a thumbnail generator, an
+    antivirus, or this very process reading the file to hash it. Those handles
+    are short lived, so waiting and retrying is the correct behaviour; giving up
+    immediately turns a transient touch into a failed download.
+    """
+    last_error: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            src.replace(dst)
+            return
+        except OSError as exc:
+            last_error = exc
+            if attempt == attempts - 1:
+                break
+            time.sleep(base_delay * (attempt + 1))
+    assert last_error is not None
+    raise OSError(
+        f"{last_error} (rename retried {attempts} times; the file stays locked "
+        f"by another process)"
+    ) from last_error
+
+
 # ── Manifest helpers ──────────────────────────────────────────────────────────
 
 def _load_manifest(dest_dir: Path) -> dict[str, dict]:
@@ -125,7 +160,7 @@ def _save_manifest(dest_dir: Path, manifest: dict[str, dict]) -> None:
     tmp = path.with_name(path.name + ".tmp")
     try:
         tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        _replace_with_retry(tmp, path)
     except OSError:
         pass
 
@@ -769,7 +804,7 @@ def download_item(
         part.unlink(missing_ok=True)
         return DownloadOutcome(rel_path=item.filename, error="server returned 0 bytes")
 
-    part.replace(dest_path)
+    _replace_with_retry(part, dest_path)
 
     ver = verify_file(
         dest_path,
@@ -839,6 +874,7 @@ def run_download_job(
         "done": 0, "skipped": 0, "errors": 0, "trashed": 0,
         "trash_errors": 0, "delete_skipped": 0, "compared": 0, "throttled": 0,
     }
+    processed_keys: set[str] = set()   # guards against a duplicated listing
     counters_lock = threading.Lock()
     manifest_lock = threading.Lock()      # serialises manifest snapshots
     trash_lock = threading.RLock()        # one trash conversation at a time
@@ -920,7 +956,7 @@ def run_download_job(
             }
             tmp = state_path.with_name(state_path.name + ".tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(state_path)
+            _replace_with_retry(tmp, state_path)
             state_items_since_save = 0
             state_saved_at = now
         except OSError:
@@ -1191,6 +1227,16 @@ def run_download_job(
                 if item is _SENTINEL:
                     break
                 last_event = time.monotonic()
+
+                # The library listing occasionally hands out the same item
+                # twice. Two workers on one media_key would write the same
+                # .part file and then fight over the rename.
+                with counters_lock:
+                    duplicated = item.media_key in processed_keys
+                    processed_keys.add(item.media_key)
+                if duplicated:
+                    _emit(f"Skipped (duplicate listing): {item.filename}", item.filename)
+                    continue
 
                 # Space is checked before every file: a full disk halfway
                 # through a backup produces truncated files that look like
