@@ -123,6 +123,25 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class _RateMeter:
+    """Items per second over a sliding window (so a slow phase is not hidden)."""
+
+    def __init__(self, window: float = 120.0) -> None:
+        self.window = window
+        self.samples: list[tuple[float, int]] = []
+
+    def update(self, processed: int, now: float) -> float:
+        self.samples.append((now, processed))
+        cutoff = now - self.window
+        while len(self.samples) > 2 and self.samples[0][0] < cutoff:
+            self.samples.pop(0)
+        if len(self.samples) < 2:
+            return 0.0
+        (t0, p0), (t1, p1) = self.samples[0], self.samples[-1]
+        elapsed = t1 - t0
+        return (p1 - p0) / elapsed if elapsed > 0 else 0.0
+
+
 # ── Path helpers ──────────────────────────────────────────────────────────────
 
 def _date_subdir(dest_dir: Path, ts: int) -> Path:
@@ -662,6 +681,15 @@ def run_download_job(
 
     done = skipped = errors = 0
     trashed = trash_errors = delete_skipped = compared = 0
+    meter = _RateMeter()
+
+    def _progress_fields() -> dict:
+        """Throughput and ETA for the progress line (cheap, no I/O)."""
+        processed = done + skipped + errors
+        rate = meter.update(processed, time.monotonic())
+        total = enumerated_count[0]
+        eta = (total - processed) / rate if rate > 0 and total > processed else None
+        return {"processed": processed, "rate": rate, "eta": eta}
     # Mutable so the producer thread can update it and the consumer can read it.
     enumerated_count: list[int] = [0]
     producer_error: list[str] = []
@@ -775,6 +803,7 @@ def run_download_job(
                 "skipped": skipped, "errors": errors,
                 "trashed": trashed, "delete_skipped": delete_skipped,
                 "compared": compared,
+                **_progress_fields(),
             })
 
         def _run_verify(compare: bool) -> Verification:
@@ -811,6 +840,7 @@ def run_download_job(
                 "skipped": skipped, "errors": errors,
                 "trashed": trashed, "delete_skipped": delete_skipped,
                 "compared": compared,
+                **_progress_fields(),
             })
             return
 
@@ -890,6 +920,7 @@ def run_download_job(
                         "trashed": trashed,
                         "delete_skipped": delete_skipped,
                         "compared": compared,
+                        **_progress_fields(),
                     })
                 continue
             if item is _SENTINEL:
@@ -930,6 +961,7 @@ def run_download_job(
                 "trashed": trashed,
                 "delete_skipped": delete_skipped,
                 "compared": compared,
+                **_progress_fields(),
             })
     except Exception as exc:  # noqa: BLE001
         fatal_error = str(exc)

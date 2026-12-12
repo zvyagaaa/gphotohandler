@@ -176,14 +176,18 @@ That first pass is slow and that is expected. The progress line tells the
 phases apart, so a long run is not a hung run:
 
 ```
-left: 18240 / 51284  —  downloaded: 12  —  skipped: 4120  —  compared: 3890  —  deleted: 3880  —  errors: 0
+left 16366/37368 · eta ~8h 15m · 33.0/min · done 12000 · skip 9000 · cmp 9050 · del 8900 · err 2
 ```
 
-`compared` counts the extra downloads spent on hash comparison; it stops
-growing once files carry a recorded hash (each successful comparison is
-remembered in the manifest). If the listing stalls for more than 10 minutes the
-job aborts with a message instead of spinning forever, and every 15 seconds of
-silence is reported in the log.
+- `left` — items not yet processed, `eta` and the rate are computed from the
+  last two minutes of work, so they follow a slow phase instead of averaging it
+  away with a fast start;
+- `cmp` counts the extra downloads spent on SHA-256 comparison; it stops growing
+  once files carry a recorded hash (every successful comparison is remembered in
+  the manifest);
+- if the listing stalls for more than 10 minutes the job aborts with a message
+  instead of spinning forever, and every 15 seconds of silence is reported in
+  the log.
 
 ---
 

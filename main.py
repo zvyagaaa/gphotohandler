@@ -77,6 +77,23 @@ def _now_str() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
+def _fmt_duration(seconds: float | None) -> str:
+    """3700 -> '1h 01m', 95 -> '1m', 30 -> '30s'."""
+    if not seconds or seconds <= 0:
+        return "—"
+    total = int(seconds)
+    if total < 60:
+        return f"{total}s"
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h {minutes:02d}m"
+    days, hours = divmod(hours, 24)
+    return f"{days}d {hours:02d}h"
+
+
 # ── Main application ──────────────────────────────────────────────────────────
 
 class App(tk.Tk):
@@ -543,16 +560,25 @@ class App(tk.Tk):
                 self._progress_bar.config(mode="indeterminate")
                 self._progress_bar.start(10)
 
-            parts = [
-                f"left: {remaining} / {self._total_items}" if remaining >= 0
-                else f"seen: {enumerated}",
-                f"downloaded: {done}",
-                f"skipped: {skipped}",
-                f"compared: {msg.get('compared', 0)}",
-                f"deleted: {msg.get('trashed', 0)}",
-                f"errors: {errors}",
+            parts = []
+            if remaining >= 0:
+                parts.append(f"left {remaining}/{self._total_items}")
+                eta = msg.get("eta")
+                if eta:
+                    parts.append(f"eta ~{_fmt_duration(eta)}")
+                rate = msg.get("rate") or 0.0
+                if rate > 0:
+                    parts.append(f"{rate * 60:.1f}/min")
+            else:
+                parts.append(f"seen {enumerated}")
+            parts += [
+                f"done {done}",
+                f"skip {skipped}",
+                f"cmp {msg.get('compared', 0)}",
+                f"del {msg.get('trashed', 0)}",
+                f"err {errors}",
             ]
-            self._progress_label_var.set("  —  ".join(parts))
+            self._progress_label_var.set(" · ".join(parts))
             if current:
                 self._current_file_var.set(f"↳ {current}")
             self._log_line(status)
