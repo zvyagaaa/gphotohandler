@@ -139,7 +139,7 @@ What "verified" means — Google never exposes a hash of the stored file, so
 |---|---|---|
 | `API size == local size` | the downloaded bytes match the size Google reports for that item | free |
 | `Content-Length == local size` | the stream was not truncated | free |
-| magic bytes / container | the file is a real JPEG/PNG/HEIC/MP4, not an HTML error page | free |
+| magic bytes / container | the file is a real JPEG/PNG/HEIC/MP4, not an HTML error page; content that contradicts its own extension (JPEG bytes in a `.HEIC`) is a rendition and never gets deleted | free |
 | recorded SHA-256 == current SHA-256 | the local file is still the exact bytes that were downloaded and verified | free |
 | local SHA-256 == SHA-256 of a fresh download | the local file **is** Google's copy, bit for bit | one extra download |
 
@@ -202,7 +202,7 @@ Tkinter UI (main thread)
             └── gpwc batchexecute API (requests + cookies)
                   └── GetLibraryPageByTakenDate / GetAlbumPage (paginated)
                         └── GetBatchMediaInfo (filenames + original size)
-                              └── GET base_url=d / =dv → stream to .part → verify
+                              └── GET base_url=d-I (original) / =dv → .part → verify
                                     └── MoveToTrash (optional, after verification)
                                           └── GetItemInfo → confirm trash_timestamp
 ```
@@ -218,8 +218,19 @@ Tkinter UI (main thread)
 
 | Type | URL suffix | Quality |
 |---|---|---|
-| Photo | `=d` | Original full resolution, all EXIF (except GPS stripped by Google) |
+| Photo | `=d-I` | Original bytes — a HEIC original stays HEIC |
+| Photo (fallback) | `=d` | Google's rendition: HEIC is transcoded to JPEG, sizes differ |
 | Video | `=dv` | High-quality transcode (not always bit-for-bit original — depends on upload method) |
+
+`=d` on a photo is the trap this fork fixes: for HEIC originals it silently
+returns a **JPEG rendition** (verified: 1.5 MB JPEG instead of the 1.3 MB HEIC
+the API reports), so older versions of this app saved JPEG bytes under `.heic`
+names. `=d-I` returns the original container and the exact size the API reports.
+Existing JPEG-in-HEIC files are detected by their content (not their extension)
+and re-downloaded over themselves, so a re-run repairs such a backup.
+
+Videos have no original URL on the thumbnail host — `=d` there returns a JPEG of
+the first frame, not the video — so they keep using `=dv`.
 
 ---
 

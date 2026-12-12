@@ -158,7 +158,11 @@ def _adopt_existing(dest_dir: Path, item: MediaItem) -> Path | None:
     ]
     for candidate in candidates:
         try:
-            if candidate.is_file() and candidate.stat().st_size == item.size:
+            if (
+                candidate.is_file()
+                and candidate.stat().st_size == item.size
+                and not rendition_mismatch(candidate)
+            ):
                 return candidate
         except OSError:
             continue
@@ -167,42 +171,69 @@ def _adopt_existing(dest_dir: Path, item: MediaItem) -> Path | None:
 
 # ── Hashing and verification ──────────────────────────────────────────────────
 
-_SIGNATURES: dict[str, tuple[bytes, ...]] = {
-    ".jpg": (b"\xff\xd8\xff",),
-    ".jpeg": (b"\xff\xd8\xff",),
-    ".png": (b"\x89PNG\r\n\x1a\n",),
-    ".gif": (b"GIF87a", b"GIF89a"),
-    ".bmp": (b"BM",),
-    ".tif": (b"II*\x00", b"MM\x00*"),
-    ".tiff": (b"II*\x00", b"MM\x00*"),
+# Container detection by content, not by extension: Google happily serves a
+# JPEG rendition under a .HEIC name (that is what "=d" does for HEIC originals),
+# so the extension alone proves nothing.
+_CONTAINERS_BY_EXT: dict[str, set[str]] = {
+    ".jpg": {"jpeg"},
+    ".jpeg": {"jpeg"},
+    ".png": {"png"},
+    ".gif": {"gif"},
+    ".webp": {"webp"},
+    ".bmp": {"bmp"},
+    ".tif": {"tiff"},
+    ".tiff": {"tiff"},
+    ".heic": {"isobmff"},
+    ".heif": {"isobmff"},
+    ".avif": {"isobmff"},
+    ".mp4": {"isobmff"},
+    ".mov": {"isobmff"},
+    ".m4v": {"isobmff"},
+    ".3gp": {"isobmff"},
+    ".mkv": {"matroska"},
+    ".webm": {"matroska"},
+    ".avi": {"avi"},
 }
 
-# ISO base media files (HEIC/HEIF/AVIF images and mp4/mov videos) have "ftyp"
-# at offset 4; Matroska/WebM start with the EBML magic; AVI is RIFF….AVI .
-_FTYP_EXTS = {".heic", ".heif", ".avif", ".mp4", ".mov", ".m4v", ".3gp"}
-_MKV_EXTS = {".mkv", ".webm"}
 
-
-def _signature_ok(path: Path) -> bool | None:
-    """True/False when the format is known, None when we have no opinion."""
-    ext = path.suffix.lower()
+def _detect_container(path: Path) -> str | None:
+    """Return the container actually stored in the file, or None if unknown."""
     try:
         with path.open("rb") as fh:
             head = fh.read(16)
     except OSError:
         return None
     if len(head) < 12:
-        return False
-    if ext in _FTYP_EXTS:
-        return head[4:8] == b"ftyp"
-    if ext in _MKV_EXTS:
-        return head.startswith(b"\x1a\x45\xdf\xa3")
-    if ext == ".avi":
-        return head.startswith(b"RIFF") and head[8:12] == b"AVI "
-    signatures = _SIGNATURES.get(ext)
-    if not signatures:
         return None
-    return any(head.startswith(sig) for sig in signatures)
+    if head[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head[:4] == b"RIFF" and head[8:12] == b"AVI ":
+        return "avi"
+    # ISO base media: HEIC/HEIF/AVIF images and mp4/mov videos — "ftyp" at 4.
+    if head[4:8] == b"ftyp":
+        return "isobmff"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return "matroska"
+    if head[:4] in (b"II*\x00", b"MM\x00*"):
+        return "tiff"
+    if head[:2] == b"BM":
+        return "bmp"
+    return None
+
+
+def rendition_mismatch(path: Path) -> bool:
+    """True when the file holds a different container than its name promises."""
+    expected = _CONTAINERS_BY_EXT.get(path.suffix.lower())
+    if not expected:
+        return False
+    container = _detect_container(path)
+    return container is not None and container not in expected
 
 
 def _sha256_of(path: Path) -> tuple[str, int]:
@@ -230,6 +261,10 @@ class Verification:
     # fatal by itself: it means the reported number describes another rendition,
     # so the hash comparison has to decide.
     size_mismatch: bool = False
+    # True when the file holds a different container than its extension (for
+    # example JPEG bytes in a .HEIC file). Such a copy is a rendition, not the
+    # original, so it must never authorise a deletion.
+    rendition_mismatch: bool = False
 
 
 def _stream_sha256(session: requests.Session, url: str) -> tuple[str, int]:
@@ -257,11 +292,16 @@ def _server_hash_matches(
     hash of the stored file, so "Google's hash" has to be recomputed by
     fetching the bytes again.
     """
-    suffix = "=dv" if item.is_video else "=d"
-    try:
-        remote_sha, remote_size = _stream_sha256(session, item.base_url + suffix)
-    except Exception as exc:  # noqa: BLE001
-        return False, f"re-download for hash comparison failed: {exc}"
+    last_error = "no download url"
+    remote_sha = remote_size = None
+    for url in _url_candidates(item):
+        try:
+            remote_sha, remote_size = _stream_sha256(session, url)
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_error = str(exc)
+    if remote_sha is None or remote_size is None:
+        return False, f"re-download for hash comparison failed: {last_error}"
     if remote_size != local_size:
         return False, f"re-download size {remote_size} != local size {local_size}"
     if remote_sha != local_sha:
@@ -297,13 +337,17 @@ def verify_file(
     if size <= 0:
         return Verification(False, "", "empty file", sha, size)
 
-    signature = _signature_ok(path)
-    if signature is False:
-        return Verification(False, "", f"corrupt signature ({path.suffix})", sha, size)
+    container = _detect_container(path)
+    if container is None:
+        return Verification(
+            False, "", f"not a recognised image or video file ({path.suffix})", sha, size
+        )
+    is_rendition = rendition_mismatch(path)
 
     if reference_sha256 and sha != reference_sha256:
         return Verification(
-            False, "", "SHA-256 differs from the value recorded at download", sha, size
+            False, "", "SHA-256 differs from the value recorded at download", sha, size,
+            False, is_rendition,
         )
 
     level = ""
@@ -311,7 +355,8 @@ def verify_file(
     if content_length:
         if content_length != size:
             return Verification(
-                False, "", f"Content-Length {content_length} != {size} bytes", sha, size
+                False, "", f"Content-Length {content_length} != {size} bytes", sha, size,
+                False, is_rendition,
             )
         level = "content-length"
 
@@ -321,24 +366,24 @@ def verify_file(
         else:
             # Google's number and the file on disk disagree. For re-encoded or
             # edited items the reported size can describe a different rendition
-            # than the one =d serves, so this is not fatal on its own — the
-            # hash comparison below decides.
+            # than the original, so this is not fatal on its own — the hash
+            # comparison below decides.
             size_mismatch = True
 
     if double_check and session is not None:
         ok, reason = _server_hash_matches(session, item, sha, size)
         if not ok:
-            return Verification(False, "", reason, sha, size, size_mismatch)
+            return Verification(False, "", reason, sha, size, size_mismatch, is_rendition)
         level = "hash"
     elif size_mismatch:
         return Verification(
             False, "",
             f"local size {size} != Google size {item.size}; "
-            f"a SHA-256 comparison with a fresh download is required",
-            sha, size, True,
+            f"a SHA-256 comparison with the original download is required",
+            sha, size, True, is_rendition,
         )
 
-    return Verification(True, level, "", sha, size, size_mismatch)
+    return Verification(True, level, "", sha, size, size_mismatch, is_rendition)
 
 
 def deletion_blocker(ver: Verification, item: MediaItem) -> str:
@@ -347,6 +392,11 @@ def deletion_blocker(ver: Verification, item: MediaItem) -> str:
         return ver.reason or "file did not pass verification"
     if not item.dedup_key:
         return "Google returned no dedup_key for this item"
+    if ver.rendition_mismatch:
+        return (
+            "local file holds a different format than the original — "
+            "it is a rendition, not the original"
+        )
     if ver.level in ("size", "hash"):
         return ""
     if item.is_video and ver.level == "content-length":
@@ -388,10 +438,43 @@ def _stream_to_file(session: requests.Session, url: str, dest: Path) -> tuple[in
     return written, content_length
 
 
+def _url_candidates(item: MediaItem) -> list[str]:
+    """Download URLs, in order of preference.
+
+    "=d-I" returns the original bytes — a HEIC original stays HEIC. Plain "=d"
+    is the old behaviour and silently hands back a JPEG *rendition* for HEIC
+    originals (verified against the API: 1.5 MB JPEG instead of the 1.3 MB
+    HEIC), so it is only a fallback.
+
+    Videos have no original URL on the thumbnail host — "=d" there returns a
+    JPEG thumbnail of the first frame, not the video — so only "=dv" is used.
+    """
+    if item.is_video:
+        return [item.base_url + "=dv"]
+    return [item.base_url + "=d-I", item.base_url + "=d"]
+
+
+def _download_to_file(session: requests.Session, item: MediaItem, dest: Path) -> tuple[int, int]:
+    """Stream the best available rendition of `item` into `dest`."""
+    last_error = "no download url"
+    for url in _url_candidates(item):
+        try:
+            return _stream_to_file(session, url, dest)
+        except Exception as exc:  # noqa: BLE001
+            last_error = str(exc)
+    raise RuntimeError(last_error)
+
+
 def _remote_content_length(session: requests.Session, item: MediaItem) -> int:
     """Best-effort Content-Length for the downloadable file (0 if unknown)."""
-    suffix = "=dv" if item.is_video else "=d"
-    url = item.base_url + suffix
+    for url in _url_candidates(item):
+        value = _content_length_for(session, url)
+        if value:
+            return value
+    return 0
+
+
+def _content_length_for(session: requests.Session, url: str) -> int:
     try:
         resp = session.head(url, timeout=_TIMEOUT, allow_redirects=True)
         if resp.status_code < 400:
@@ -443,14 +526,18 @@ def download_item(
     double_check: bool = False,
 ) -> DownloadOutcome:
     """Download and verify one media item (or reuse a verified local copy)."""
-    # 1. Manifest hit — skip by media_key, but re-download a damaged file.
+    # 1. Manifest hit — skip by media_key, but re-download a damaged file or a
+    #    file whose content is not the format its own name promises (older
+    #    versions saved JPEG renditions as .HEIC because "=d" transcodes).
     entry = manifest.get(item.media_key)
+    target: Path | None = None
     if entry:
         existing = dest_dir / str(entry.get("path") or "")
         try:
             existing_ok = existing.is_file() and existing.stat().st_size > 0
             recorded_size = int(entry.get("size") or 0)
-            if existing_ok and (not recorded_size or existing.stat().st_size == recorded_size):
+            same_size = not recorded_size or existing.stat().st_size == recorded_size
+            if existing_ok and same_size and not rendition_mismatch(existing):
                 size = existing.stat().st_size
                 return DownloadOutcome(
                     rel_path=str(entry["path"]),
@@ -461,6 +548,10 @@ def download_item(
                         str(entry.get("sha256") or ""), size,
                     ),
                 )
+            if existing_ok:
+                # Re-download over the same path instead of leaving a broken or
+                # transcoded file next to its replacement.
+                target = existing
         except (OSError, ValueError, TypeError):
             pass
         # Manifest entry exists but the file is missing/truncated — re-download.
@@ -481,25 +572,25 @@ def download_item(
             "deleted": False,
             "adopted": True,
         }
-        signature = _signature_ok(adopted)
-        warning = "" if signature is not False else f"corrupt signature ({adopted.suffix})"
+        container = _detect_container(adopted)
+        warning = "" if container else f"not a recognised image or video ({adopted.suffix})"
         return DownloadOutcome(rel_path=rel_path, path=adopted, skipped=True,
                                adopted=True, warning=warning,
                                ver=Verification(True, "", "", "", size))
 
     # 3. Real download, to a temporary file so a crash never leaves a
     #    half-written file that looks complete.
-    folder = _date_subdir(dest_dir, item.creation_timestamp)
-    folder.mkdir(parents=True, exist_ok=True)
-    dest_path = _unique_path(folder, item.filename, item.media_key)
+    if target is None:
+        folder = _date_subdir(dest_dir, item.creation_timestamp)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = _unique_path(folder, item.filename, item.media_key)
+    dest_path = target
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
     rel_path = dest_path.relative_to(dest_dir).as_posix()
-
-    suffix = "=dv" if item.is_video else "=d"
-    url = item.base_url + suffix
     part = dest_path.with_name(dest_path.name + ".part")
 
     try:
-        written, content_length = _stream_to_file(session, url, part)
+        written, content_length = _download_to_file(session, item, part)
     except Exception as exc:  # noqa: BLE001
         part.unlink(missing_ok=True)
         return DownloadOutcome(rel_path=item.filename, error=str(exc))
