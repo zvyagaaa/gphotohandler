@@ -971,6 +971,7 @@ def run_download_job(
     # Deletion state (only used when delete_after is on).
     trash_client = None
     trash_buffer: list[MediaItem] = []
+    trash_known: set[str] = set()   # media keys confirmed to be in the trash
     consecutive_trash_failures = 0
     deletion_disabled = ""
 
@@ -998,9 +999,18 @@ def run_download_job(
         ok, detail = gphotos_api.move_to_trash(trash_client, keys)
         confirmed: dict[str, bool] = {}
         if ok:
-            confirmed = gphotos_api.media_in_trash(
-                trash_client, [it.media_key for it in batch]
-            )
+            # The trash listing is the proof, not GetItemInfo: on this account
+            # ItemInfo comes back without trash_timestamp, which made every
+            # successful deletion look like a failure.
+            pending = [it.media_key for it in batch if it.media_key not in trash_known]
+            if pending:
+                try:
+                    trash_known.update(
+                        gphotos_api.trash_contains(trash_client, pending)
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            confirmed = {it.media_key: it.media_key in trash_known for it in batch}
 
         moved = failed = 0
         log_lines: list[str] = []

@@ -333,7 +333,12 @@ _VERIFY_CHUNK = 10  # GetItemInfo payloads per HTTP request
 
 
 def media_in_trash(api_client, media_keys: list[str]) -> dict[str, bool]:
-    """Return {media_key: is_in_trash} using batched GetItemInfo calls."""
+    """Return {media_key: is_in_trash} using batched GetItemInfo calls.
+
+    Kept for reference: on a real account the ItemInfo parser can come back
+    without `trash_timestamp`, which made every deletion look like a failure.
+    trash_contains() is what the job actually uses.
+    """
     from gpwc import payloads  # type: ignore
 
     result: dict[str, bool] = {}
@@ -349,3 +354,31 @@ def media_in_trash(api_client, media_keys: list[str]) -> dict[str, bool]:
             if resp.success and resp.data is not None:
                 result[key] = bool(getattr(resp.data, "trash_timestamp", None))
     return result
+
+
+def trash_contains(
+    api_client, media_keys: list[str], max_pages: int = 200
+) -> set[str]:
+    """Return the subset of `media_keys` that are currently in the trash.
+
+    The trash listing is the only reliable proof that a deletion happened: it
+    parses independently of GetItemInfo and was verified against a real account
+    (the item appeared on the first page right after MoveToTrash).
+    """
+    from gpwc import payloads  # type: ignore
+
+    wanted = set(media_keys)
+    found: set[str] = set()
+    page_id = None
+    for _ in range(max_pages):
+        resp = payloads.GetTrashPage(page_id=page_id).execute(api_client)
+        if not resp.success or not resp.data or not resp.data.items:
+            break
+        page_keys = {item.media_key for item in resp.data.items if item.media_key}
+        found |= page_keys & wanted
+        if found >= wanted:
+            break
+        page_id = resp.data.next_page_id
+        if not page_id:
+            break
+    return found
