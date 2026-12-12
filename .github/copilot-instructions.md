@@ -10,6 +10,7 @@ A Python 3.10+ Tkinter GUI app that downloads a Google Photos library using a re
 | `client.py` | Enumerate library/albums via `gpwc.Client`; yields `MediaItem` / `Album` dataclasses. Also holds the write side: `move_to_trash()`, `media_in_trash()` |
 | `downloader.py` | Producer-consumer download pipeline; verification; dedup via `.gphoto_manifest.json`; optional trash-after-verify |
 | `main.py` | Tkinter `App(tk.Tk)` — all UI; polls `progress_queue` every 200 ms |
+| `applog.py` | On-disk run log (`~/.gphotohandler/gphotohandler.log`, rotating); `_log_line()` mirrors into it, `install_hooks()` catches thread/main-thread exceptions |
 
 Config and cookies are stored under `~/.gphotohandler/`. No environment variables.
 

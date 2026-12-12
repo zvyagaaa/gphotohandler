@@ -146,6 +146,20 @@ Rules:
   manifest, so a resume can never duplicate work or lose items;
 - album downloads do not use a bookmark (albums have no date cursor).
 
+### Log file
+
+Every line that appears in the window is also appended to
+`~/.gphotohandler/gphotohandler.log` (5 MB, three rotated backups), so a crash
+can still be diagnosed after the window is gone. The file additionally records:
+
+- the parameters of each run — source, album, date range, media type, deletion
+  flags, resume point, destination;
+- a `run finished: …` line with all counters;
+- uncaught exceptions from the UI and from worker threads, with tracebacks.
+
+The **Open log** button next to *Cancel* opens the file in the default editor,
+and the first line in the pane shows its path.
+
 ---
 
 ## Optional: delete from Google Photos after a verified download
@@ -252,6 +266,7 @@ Tkinter UI (main thread)
 - **Enumeration:** `client.py` — wraps [`gpwc`](https://github.com/xob0t/google_photos_web_client), paginates the library/album API, resolves filenames, original sizes and `dedup_key` via batch info calls
 - **Download:** `downloader.py` — streams `base_url + "=d"` (photos) or `"=dv"` (videos) into a `.part` file, verifies it, manages the manifest, and (optionally) trashes verified originals in batches of 50
 - **UI:** `main.py` — Tkinter GUI, `root.after()` progress polling, systemd-inhibit sleep prevention
+- **Log:** `applog.py` — mirrors the pane into `~/.gphotohandler/gphotohandler.log`, captures uncaught exceptions and per-run parameters
 
 ---
 

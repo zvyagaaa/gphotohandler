@@ -1027,21 +1027,24 @@ def run_download_job(
     except Exception as exc:  # noqa: BLE001
         fatal_error = str(exc)
 
-    producer_thread.join(timeout=5)
+    try:
+        producer_thread.join(timeout=5)
 
-    if producer_error and not fatal_error:
-        fatal_error = f"Enumeration error: {producer_error[0]}"
+        if producer_error and not fatal_error:
+            fatal_error = f"Enumeration error: {producer_error[0]}"
 
-    # Pending deletions are only flushed on a clean finish: if the user
-    # cancelled, leave the remaining originals untouched on the server.
-    if delete_after and not cancel_event.is_set():
-        _flush_trash()
+        # Pending deletions are only flushed on a clean finish: if the user
+        # cancelled, leave the remaining originals untouched on the server.
+        if delete_after and not cancel_event.is_set():
+            _flush_trash()
 
-    if state_meta is not None:
-        if cancel_event.is_set() or fatal_error:
-            _save_state(force=True)  # interrupted — keep the bookmark
-        else:
-            clear_resume_state(dest_dir)  # finished — nothing left to resume
+        if state_meta is not None:
+            if cancel_event.is_set() or fatal_error:
+                _save_state(force=True)  # interrupted — keep the bookmark
+            else:
+                clear_resume_state(dest_dir)  # finished — nothing left to resume
+    except Exception as exc:  # noqa: BLE001 — a cleanup error must not hang the UI
+        fatal_error = fatal_error or f"cleanup failed: {exc}"
 
     _save_manifest(dest_dir, manifest)
     progress_queue.put({

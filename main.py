@@ -24,14 +24,17 @@ Layout:
 
 from __future__ import annotations
 
+import os
 import queue
 import subprocess
+import sys
 import threading
 import tkinter as tk
 from datetime import datetime, date
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import applog
 import auth
 import client as gphotos_client
 import downloader
@@ -97,7 +100,7 @@ def _fmt_duration(seconds: float | None) -> str:
 # ── Main application ──────────────────────────────────────────────────────────
 
 class App(tk.Tk):
-    def __init__(self) -> None:
+    def __init__(self, log_dir: Path | None = None) -> None:
         super().__init__()
         self.title(APP_TITLE)
         self.resizable(True, True)
@@ -110,13 +113,29 @@ class App(tk.Tk):
         self._job_thread: threading.Thread | None = None
         self._inhibit_proc: subprocess.Popen | None = None
 
+        self._log_path = applog.setup(log_dir)
+        applog.install_hooks()
+        applog.log(f"working directory: {Path.cwd()}")
+        applog.log(f"authenticated: {auth.is_authenticated()}")
+
         self._build_ui()
         self._refresh_auth_status()
         self.after(200, self._poll_progress)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._log_line(f"Log file: {self._log_path}")
+
+    def report_callback_exception(self, exc, val, tb) -> None:  # type: ignore[override]
+        """Tk swallows callback errors into stderr; keep them on disk too."""
+        applog.exception(exc, val, tb, context="tk callback")
+        self._log_line(f"INTERNAL ERROR: {val}")
+        try:
+            messagebox.showerror("Internal error", f"{val}\n\nDetails: {self._log_path}")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_close(self) -> None:
         """Clean up inhibitor and exit when the window is closed."""
+        applog.log("window closed by the user")
         self._cancel_event.set()
         self._stop_inhibit()
         self.destroy()
@@ -271,6 +290,10 @@ class App(tk.Tk):
         )
         self._cancel_btn.pack(side="left", padx=4)
 
+        ttk.Button(ctrl_frame, text="Open log", command=self._on_open_log).pack(
+            side="right", padx=4
+        )
+
         # ── Progress ──────────────────────────────────────────────────────────
         prog_frame = ttk.LabelFrame(self, text="Progress")
         prog_frame.pack(fill="both", expand=True, **pad)
@@ -380,6 +403,23 @@ class App(tk.Tk):
         path = filedialog.askdirectory(title="Select destination folder")
         if path:
             self._dest_var.set(path)
+
+    # ── Log file ──────────────────────────────────────────────────────────────
+
+    def _on_open_log(self) -> None:
+        target = Path(self._log_path) if self._log_path else None
+        if target is None or not target.exists():
+            messagebox.showinfo("Log file", f"Nothing logged yet.\nExpected at: {target}")
+            return
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(target)])
+            else:
+                subprocess.Popen(["xdg-open", str(target)])
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showinfo("Log file", f"{target}\n\n({exc})")
 
     # ── After-download options ────────────────────────────────────────────────
 
@@ -497,6 +537,12 @@ class App(tk.Tk):
         self._cancel_btn.config(state="normal")
         self._log_line("─" * 50)
         self._log_line(f"Starting download → {dest_dir}")
+        applog.log(
+            f"run start: source={'album' if is_album else 'all'}, album={album_key or '-'}, "
+            f"dates={from_str or '-'}..{to_str or '-'}, media={media_type}, "
+            f"delete={delete_after}, delete_videos={delete_videos}, "
+            f"double_check={double_check}, resume_ts={resume_ts}, dest={dest_dir}"
+        )
         if resume_ts and previous_state:
             self._log_line(
                 f"Resuming from {date.fromtimestamp(resume_ts).isoformat()} "
@@ -676,6 +722,11 @@ class App(tk.Tk):
                     f"{trash_errors} failed, {delete_skipped} left on Google "
                     f"because verification did not pass."
                 )
+            applog.log(
+                f"run finished: cancelled={cancelled}, done={done}, skipped={skipped}, "
+                f"errors={errors}, trashed={trashed}, trash_errors={trash_errors}, "
+                f"delete_skipped={delete_skipped}, fatal={fatal!r}"
+            )
             if disabled:
                 self._log_line(f"Deletion stopped: {disabled}")
             self._current_file_var.set("")
@@ -689,6 +740,7 @@ class App(tk.Tk):
         self._log.insert("end", f"[{_now_str()}] {text}\n")
         self._log.see("end")
         self._log.config(state="disabled")
+        applog.log(text)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
