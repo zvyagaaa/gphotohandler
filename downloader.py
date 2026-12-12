@@ -41,6 +41,7 @@ import hashlib
 import json
 import queue
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.cookiejar import MozillaCookieJar
@@ -59,6 +60,9 @@ _TRASH_LOG_NAME = ".gphoto_trash_log.txt"
 
 _TRASH_BATCH = 50                    # dedup_keys per MoveToTrash call
 _MAX_CONSECUTIVE_TRASH_FAILURES = 3  # then stop deleting, keep downloading
+
+_IDLE_NOTE_AFTER = 15     # seconds of silence before the UI gets a heartbeat
+_IDLE_TIMEOUT = 600       # seconds without any new item -> abort the job
 
 _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) "
@@ -657,7 +661,7 @@ def run_download_job(
     manifest = _load_manifest(dest_dir)
 
     done = skipped = errors = 0
-    trashed = trash_errors = delete_skipped = 0
+    trashed = trash_errors = delete_skipped = compared = 0
     # Mutable so the producer thread can update it and the consumer can read it.
     enumerated_count: list[int] = [0]
     producer_error: list[str] = []
@@ -737,7 +741,7 @@ def run_download_job(
         })
 
     def _maybe_delete(item: MediaItem, outcome: DownloadOutcome) -> None:
-        nonlocal delete_skipped
+        nonlocal delete_skipped, compared
         if not delete_after or deletion_disabled:
             return
         if not outcome.rel_path or outcome.path is None or outcome.error:
@@ -770,10 +774,13 @@ def run_download_job(
                 "status": f"Comparing SHA-256 with Google: {outcome.rel_path}",
                 "skipped": skipped, "errors": errors,
                 "trashed": trashed, "delete_skipped": delete_skipped,
+                "compared": compared,
             })
 
         def _run_verify(compare: bool) -> Verification:
+            nonlocal compared
             if compare:
+                compared += 1
                 _announce_compare()
             return verify_file(
                 outcome.path,
@@ -803,6 +810,7 @@ def run_download_job(
                 "status": f"Kept on Google — {outcome.rel_path}: {blocker}",
                 "skipped": skipped, "errors": errors,
                 "trashed": trashed, "delete_skipped": delete_skipped,
+                "compared": compared,
             })
             return
 
@@ -849,6 +857,8 @@ def run_download_job(
     producer_thread = threading.Thread(target=_producer, daemon=True)
     producer_thread.start()
 
+    last_event = time.monotonic()
+    last_idle_note = 0
     try:
         while True:
             if cancel_event.is_set():
@@ -856,9 +866,35 @@ def run_download_job(
             try:
                 item = item_queue.get(timeout=0.5)
             except queue.Empty:
+                if not producer_thread.is_alive():
+                    # The producer finished (or crashed) without leaving the
+                    # sentinel; nothing more will ever arrive.
+                    break
+                idle = time.monotonic() - last_event
+                if idle > _IDLE_TIMEOUT:
+                    fatal_error = (
+                        f"enumeration stopped responding for {int(idle)} s — "
+                        f"job aborted, {done} file(s) downloaded"
+                    )
+                    break
+                if idle > _IDLE_NOTE_AFTER and int(idle) // _IDLE_NOTE_AFTER != last_idle_note:
+                    last_idle_note = int(idle) // _IDLE_NOTE_AFTER
+                    progress_queue.put({
+                        "phase": "dl",
+                        "done": done,
+                        "enumerated": enumerated_count[0],
+                        "current": "",
+                        "status": f"Waiting for the library listing… ({int(idle)} s without new items)",
+                        "skipped": skipped,
+                        "errors": errors,
+                        "trashed": trashed,
+                        "delete_skipped": delete_skipped,
+                        "compared": compared,
+                    })
                 continue
             if item is _SENTINEL:
                 break
+            last_event = time.monotonic()
 
             outcome = download_item(
                 session, item, dest_dir, manifest, double_check=double_check
@@ -893,6 +929,7 @@ def run_download_job(
                 "errors": errors,
                 "trashed": trashed,
                 "delete_skipped": delete_skipped,
+                "compared": compared,
             })
     except Exception as exc:  # noqa: BLE001
         fatal_error = str(exc)
@@ -917,6 +954,7 @@ def run_download_job(
         "trashed": trashed,
         "trash_errors": trash_errors,
         "delete_skipped": delete_skipped,
+        "compared": compared,
         "deletion_disabled": deletion_disabled,
         "fatal_error": fatal_error,
     })

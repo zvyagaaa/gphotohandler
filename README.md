@@ -40,6 +40,7 @@ This app works around the restriction by:
 - **Date-organised output** — files saved as `YYYY/YYYY-MM/filename` automatically
 - **Resume support** — interrupted downloads pick up where they left off
 - **Pipelined** — downloading starts immediately while the library is still being enumerated
+- **Loop-safe listing** — stops when Google repeats a page or a `next_page_id`, so an exhausted library can never turn into an endless run
 - **Sleep prevention** — blocks system sleep/idle via `systemd-inhibit` for the duration of the download
 - **Clean cancellation** — cancel mid-job without leaving partial files
 
@@ -170,6 +171,19 @@ existing file is re-downloaded once, compared by SHA-256 with Google's copy,
 and only then trashed — so the first run of deletion mode is both a full
 integrity audit of your backup and a byte-for-byte comparison, at the cost of
 one extra pass over the library's traffic.
+
+That first pass is slow and that is expected. The progress line tells the
+phases apart, so a long run is not a hung run:
+
+```
+left: 18240 / 51284  —  downloaded: 12  —  skipped: 4120  —  compared: 3890  —  deleted: 3880  —  errors: 0
+```
+
+`compared` counts the extra downloads spent on hash comparison; it stops
+growing once files carry a recorded hash (each successful comparison is
+remembered in the manifest). If the listing stalls for more than 10 minutes the
+job aborts with a message instead of spinning forever, and every 15 seconds of
+silence is reported in the log.
 
 ---
 

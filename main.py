@@ -530,23 +530,31 @@ class App(tk.Tk):
             status = msg["status"]
             current = msg["current"]
 
+            processed = done + skipped + errors
             if self._total_items:
                 # Enumeration finished — show a real filling bar.
-                processed = done + skipped + errors
                 pct = min(100.0, 100.0 * processed / self._total_items)
+                remaining = max(0, self._total_items - processed)
                 self._progress_bar.stop()
                 self._progress_bar.config(mode="determinate")
                 self._progress_var.set(pct)
             else:
+                remaining = -1
                 self._progress_bar.config(mode="indeterminate")
                 self._progress_bar.start(10)
 
-            self._progress_label_var.set(
-                f"Downloaded {done} / {enumerated} seen  —  "
-                f"skipped: {skipped}  errors: {errors}  "
-                f"deleted on Google: {msg.get('trashed', 0)}"
-            )
-            self._current_file_var.set(f"↳ {current}")
+            parts = [
+                f"left: {remaining} / {self._total_items}" if remaining >= 0
+                else f"seen: {enumerated}",
+                f"downloaded: {done}",
+                f"skipped: {skipped}",
+                f"compared: {msg.get('compared', 0)}",
+                f"deleted: {msg.get('trashed', 0)}",
+                f"errors: {errors}",
+            ]
+            self._progress_label_var.set("  —  ".join(parts))
+            if current:
+                self._current_file_var.set(f"↳ {current}")
             self._log_line(status)
 
         elif phase == "trash":
@@ -563,7 +571,11 @@ class App(tk.Tk):
             self._total_items = n
             self._progress_bar.stop()
             self._progress_bar.config(mode="determinate")
-            self._log_line(f"Enumeration complete — {n} items found. Downloading remaining…")
+            if n == 0:
+                self._progress_label_var.set("No items found for this selection.")
+                self._log_line("Enumeration complete — nothing to download.")
+            else:
+                self._log_line(f"Enumeration complete — {n} items found. Downloading remaining…")
 
         elif phase == "enum_error":
             n = msg["enumerated"]

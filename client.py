@@ -183,6 +183,12 @@ def list_all_media(
     client = _make_client(cookies_path)
     page_id = None
     count = 0
+    # Google can keep handing out pages after the library is exhausted (an
+    # expired page token makes it serve the same items again). Without these
+    # guards the enumeration never ends: the counter climbs forever while every
+    # item is skipped as a duplicate.
+    seen_keys: set[str] = set()
+    seen_pages: set[str] = set()
 
     while True:
         if cancel_event and cancel_event.is_set():
@@ -193,10 +199,15 @@ def list_all_media(
             return
 
         page_items = resp.data.items
-        media_keys = [item.media_key for item in page_items]
+        fresh_items = [item for item in page_items if item.media_key not in seen_keys]
+        if not fresh_items:
+            return  # nothing new on this page — we are done
+        seen_keys.update(item.media_key for item in page_items)
+
+        media_keys = [item.media_key for item in fresh_items]
         infos = _fetch_media_info(client, media_keys)
 
-        for item in page_items:
+        for item in fresh_items:
             if cancel_event and cancel_event.is_set():
                 return
 
@@ -218,8 +229,9 @@ def list_all_media(
                 progress_cb(count)
 
         page_id = resp.data.next_page_id
-        if not page_id:
+        if not page_id or page_id in seen_pages:
             return
+        seen_pages.add(page_id)
 
 
 def list_album_media(
@@ -235,6 +247,8 @@ def list_album_media(
     client = _make_client(cookies_path)
     page_id = None
     count = 0
+    seen_keys: set[str] = set()
+    seen_pages: set[str] = set()
 
     while True:
         if cancel_event and cancel_event.is_set():
@@ -248,10 +262,15 @@ def list_album_media(
             return
 
         page_items = resp.data.items
-        media_keys = [item.media_key for item in page_items]
+        fresh_items = [item for item in page_items if item.media_key not in seen_keys]
+        if not fresh_items:
+            return
+        seen_keys.update(item.media_key for item in page_items)
+
+        media_keys = [item.media_key for item in fresh_items]
         infos = _fetch_media_info(client, media_keys)
 
-        for item in page_items:
+        for item in fresh_items:
             if cancel_event and cancel_event.is_set():
                 return
 
@@ -267,8 +286,9 @@ def list_album_media(
                 progress_cb(count)
 
         page_id = resp.data.next_page_id
-        if not page_id:
+        if not page_id or page_id in seen_pages:
             return
+        seen_pages.add(page_id)
 
 
 # ── Public API: write (destructive — used only by the verified-delete path) ───
