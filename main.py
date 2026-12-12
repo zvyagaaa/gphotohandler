@@ -41,9 +41,20 @@ import downloader
 
 APP_TITLE = "Google Photos Downloader"
 WIN_WIDTH = 620
-WIN_HEIGHT = 640
+WIN_HEIGHT = 760
 
 _ALBUM_PLACEHOLDER = "— select an album —"
+
+_DELETE_WARNING = (
+    "After each download the file is checked (size, signature, SHA-256). Only files "
+    "that pass every check are moved to the Google Photos trash — they stay there "
+    "for 30 days, so a mistake is recoverable only from the trash.\n\n"
+    "Files that are already on disk from earlier runs have no recorded hash, so "
+    "they are re-downloaded once to compare SHA-256 with Google's copy. That can "
+    "be as much traffic as the library itself.\n\n"
+    "Anything that fails verification stays untouched on Google.\n\n"
+    "Enable deleting from Google Photos?"
+)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -195,6 +206,40 @@ class App(tk.Tk):
             side="right", padx=8, pady=6
         )
 
+        # ── After download (optional, destructive) ────────────────────────────
+        after_frame = ttk.LabelFrame(self, text="After Download (optional)")
+        after_frame.pack(fill="x", **pad)
+
+        self._delete_after_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            after_frame,
+            text="Delete from Google Photos once a download is verified (moves to Trash)",
+            variable=self._delete_after_var,
+            command=self._on_delete_toggle,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(6, 2))
+
+        self._double_check_var = tk.BooleanVar(value=False)
+        self._double_check_chk = ttk.Checkbutton(
+            after_frame,
+            text="Re-check fresh downloads by SHA-256 too (2× traffic; files already on disk are always re-checked)",
+            variable=self._double_check_var,
+            state="disabled",
+        )
+        self._double_check_chk.grid(
+            row=1, column=0, columnspan=2, sticky="w", padx=(26, 8), pady=0
+        )
+
+        self._delete_videos_var = tk.BooleanVar(value=False)
+        self._delete_videos_chk = ttk.Checkbutton(
+            after_frame,
+            text="Also delete videos (=dv is a Google transcode, not the original)",
+            variable=self._delete_videos_var,
+            state="disabled",
+        )
+        self._delete_videos_chk.grid(
+            row=2, column=0, columnspan=2, sticky="w", padx=(26, 8), pady=(0, 6)
+        )
+
         # ── Controls ──────────────────────────────────────────────────────────
         ctrl_frame = ttk.Frame(self)
         ctrl_frame.pack(fill="x", padx=10, pady=6)
@@ -319,6 +364,13 @@ class App(tk.Tk):
         if path:
             self._dest_var.set(path)
 
+    # ── After-download options ────────────────────────────────────────────────
+
+    def _on_delete_toggle(self) -> None:
+        state = "normal" if self._delete_after_var.get() else "disabled"
+        self._double_check_chk.config(state=state)
+        self._delete_videos_chk.config(state=state)
+
     # ── Download ──────────────────────────────────────────────────────────────
 
     def _on_start(self) -> None:
@@ -348,6 +400,22 @@ class App(tk.Tk):
         mt_label = self._media_type_var.get()
         media_type_map = {"All": "ALL", "Photos only": "PHOTO", "Videos only": "VIDEO"}
         media_type = media_type_map.get(mt_label, "ALL")
+
+        delete_after = bool(self._delete_after_var.get())
+        double_check = bool(self._double_check_var.get())
+        delete_videos = bool(self._delete_videos_var.get())
+
+        if delete_after:
+            warning = _DELETE_WARNING
+            if not delete_videos:
+                warning += "\n\nVideos will be downloaded but kept on Google."
+            if not messagebox.askyesno(
+                "Delete from Google Photos",
+                warning,
+                icon="warning",
+                default="no",
+            ):
+                return
 
         # Determine source iterator.
         if self._source_var.get() == "album":
@@ -387,6 +455,12 @@ class App(tk.Tk):
         self._cancel_btn.config(state="normal")
         self._log_line("─" * 50)
         self._log_line(f"Starting download → {dest_dir}")
+        if delete_after:
+            self._log_line(
+                "Deletion ON — verified files are moved to the Google Photos trash"
+                + (" (videos included)" if delete_videos else " (photos only)")
+                + ("; SHA-256 double check" if double_check else "")
+            )
 
         self._start_inhibit()
         self._job_thread = threading.Thread(
@@ -397,6 +471,9 @@ class App(tk.Tk):
                 "dest_dir": dest_dir,
                 "progress_queue": self._progress_queue,
                 "cancel_event": self._cancel_event,
+                "delete_after": delete_after,
+                "delete_videos": delete_videos,
+                "double_check": double_check,
             },
             daemon=True,
         )
@@ -466,10 +543,20 @@ class App(tk.Tk):
 
             self._progress_label_var.set(
                 f"Downloaded {done} / {enumerated} seen  —  "
-                f"skipped: {skipped}  errors: {errors}"
+                f"skipped: {skipped}  errors: {errors}  "
+                f"deleted on Google: {msg.get('trashed', 0)}"
             )
             self._current_file_var.set(f"↳ {current}")
             self._log_line(status)
+
+        elif phase == "trash":
+            moved = msg.get("trashed", 0)
+            failed = msg.get("failed", 0)
+            reason = msg.get("reason", "")
+            if reason and not moved:
+                self._log_line(f"TRASH: {moved} moved, {failed} failed — {reason}")
+            else:
+                self._log_line(f"TRASH: {moved} moved to Google Trash, {failed} failed")
 
         elif phase == "enum_done":
             n = msg["enumerated"]
@@ -492,6 +579,10 @@ class App(tk.Tk):
             done = msg.get("done", 0)
             skipped = msg.get("skipped", 0)
             errors = msg.get("errors", 0)
+            trashed = msg.get("trashed", 0)
+            trash_errors = msg.get("trash_errors", 0)
+            delete_skipped = msg.get("delete_skipped", 0)
+            disabled = msg.get("deletion_disabled") or ""
             fatal = msg.get("fatal_error")
             if fatal:
                 self._progress_label_var.set(f"Failed: {fatal}")
@@ -499,15 +590,25 @@ class App(tk.Tk):
                 messagebox.showerror("Download failed", fatal)
             elif cancelled:
                 self._progress_label_var.set(
-                    f"Cancelled — downloaded {done}, skipped {skipped}, errors {errors}."
+                    f"Cancelled — downloaded {done}, skipped {skipped}, "
+                    f"errors {errors}, deleted on Google {trashed}."
                 )
                 self._log_line("Download cancelled.")
             else:
                 self._progress_var.set(100.0)
                 self._progress_label_var.set(
-                    f"Done — downloaded {done}, skipped {skipped}, errors {errors}."
+                    f"Done — downloaded {done}, skipped {skipped}, "
+                    f"errors {errors}, deleted on Google {trashed}."
                 )
                 self._log_line("Download complete.")
+            if trashed or trash_errors or delete_skipped:
+                self._log_line(
+                    f"Deletion: {trashed} moved to Google Trash, "
+                    f"{trash_errors} failed, {delete_skipped} left on Google "
+                    f"because verification did not pass."
+                )
+            if disabled:
+                self._log_line(f"Deletion stopped: {disabled}")
             self._current_file_var.set("")
             self._start_btn.config(state="normal")
             self._cancel_btn.config(state="disabled")

@@ -1,5 +1,14 @@
 # Google Photos Downloader
 
+> **Fork note.** This repository is a modified copy of
+> [hensenx/gphotohandler](https://github.com/hensenx/gphotohandler) (MIT licensed,
+> all original copyrights stay with its authors). On top of upstream it adds a
+> *verified delete* mode: once a file is downloaded and checked, the original can
+> be moved to the Google Photos trash, and files that were already on disk are
+> re-downloaded once so their SHA-256 can be compared with Google's copy before
+> anything is removed. See
+> [Optional: delete from Google Photos after a verified download](#optional-delete-from-google-photos-after-a-verified-download).
+
 A desktop GUI app that downloads your entire Google Photos library to local storage — **no API key or Google Cloud project required**.
 
 It uses a one-time browser login (Playwright) to authenticate, then talks directly to the same internal web API that the Google Photos website uses, giving access to your full library with original-quality files.
@@ -26,6 +35,8 @@ This app works around the restriction by:
 - **Date range filter** — narrow downloads to a specific date range
 - **Media type filter** — photos only, videos only, or both
 - **Smart deduplication** — skip-by-`media_key` manifest (not filename), so two different photos with the same name are never confused
+- **Skip what is already on disk** — the manifest stores size and SHA-256 per item, so a truncated or corrupted file is re-downloaded while a complete one is skipped; files without a manifest entry are adopted when their size matches Google's
+- **Optional verified delete** — after a download passes verification, the original can be moved to the Google Photos trash (see below)
 - **Date-organised output** — files saved as `YYYY/YYYY-MM/filename` automatically
 - **Resume support** — interrupted downloads pick up where they left off
 - **Pipelined** — downloading starts immediately while the library is still being enumerated
@@ -114,6 +125,51 @@ Hit **Start Download** — progress is shown live. Click **Cancel** to stop clea
 
 ---
 
+## Optional: delete from Google Photos after a verified download
+
+Tick **Delete from Google Photos once a download is verified** to turn the
+downloader into a move-off-Google tool: for every item saved locally, the app
+first proves the local copy is intact and only then moves the original to the
+Google Photos **trash** (recoverable for 30 days).
+
+What "verified" means — Google never exposes a hash of the stored file, so
+"compare the hash" always means *compute Google's side yourself*:
+
+| Check | What it proves | Cost |
+|---|---|---|
+| `API size == local size` | the downloaded bytes match the size Google reports for that item | free |
+| `Content-Length == local size` | the stream was not truncated | free |
+| magic bytes / container | the file is a real JPEG/PNG/HEIC/MP4, not an HTML error page | free |
+| recorded SHA-256 == current SHA-256 | the local file is still the exact bytes that were downloaded and verified | free |
+| local SHA-256 == SHA-256 of a fresh download | the local file **is** Google's copy, bit for bit | one extra download |
+
+Files that are already on disk (from an earlier version, or found on disk
+without a manifest entry) have no recorded hash, so they are **always**
+re-downloaded once and compared by SHA-256 before anything is deleted — the
+checkbox only extends that check to items downloaded in the same run.
+
+Rules the app follows:
+
+- Every failed check keeps the item on Google and logs the reason.
+- Photos must match the size Google reports. If Google reports no size, the
+  item is not deleted unless a hash comparison with a fresh download passes.
+- Videos are downloaded as a Google transcode (`=dv`), so the local file is
+  **not** the original — deleting them is a separate opt-in checkbox.
+- Deletion goes to the trash, never to permanent deletion.
+- Three failed trash attempts in a row stop deletion for the run; downloads
+  continue.
+- Cancelling leaves every not-yet-trashed original on Google.
+- `dest_dir/.gphoto_trash_log.txt` records what was trashed, when, and where
+  the local copy lives.
+
+Turning the option on for a library you already downloaded works too: every
+existing file is re-downloaded once, compared by SHA-256 with Google's copy,
+and only then trashed — so the first run of deletion mode is both a full
+integrity audit of your backup and a byte-for-byte comparison, at the cost of
+one extra pass over the library's traffic.
+
+---
+
 ## Output structure
 
 ```
@@ -127,7 +183,8 @@ Hit **Start Download** — progress is shown live. Click **Cancel** to stop clea
 ├── 2024/
 │   └── 2024-01/
 │       └── IMG_0001.jpg
-└── .gphoto_manifest.json   ← tracks downloaded media_keys for resume/dedup
+└── .gphoto_manifest.json   ← media_key → {path, size, sha256, deleted}
+                              (resume/dedup + proof the file was verified)
 ```
 
 ---
@@ -141,13 +198,15 @@ Tkinter UI (main thread)
             │     └── persistent Chromium profile → cookies.txt
             └── gpwc batchexecute API (requests + cookies)
                   └── GetLibraryPageByTakenDate / GetAlbumPage (paginated)
-                        └── GetBatchMediaInfo (filenames)
-                              └── GET base_url=d / =dv → stream to disk
+                        └── GetBatchMediaInfo (filenames + original size)
+                              └── GET base_url=d / =dv → stream to .part → verify
+                                    └── MoveToTrash (optional, after verification)
+                                          └── GetItemInfo → confirm trash_timestamp
 ```
 
 - **Auth:** `auth.py` — Playwright opens a real browser, waits for login, saves cookies as Netscape `cookies.txt` to `~/.gphotohandler/`
-- **Enumeration:** `client.py` — wraps [`gpwc`](https://github.com/xob0t/google_photos_web_client), paginates the library/album API, resolves filenames via batch info calls
-- **Download:** `downloader.py` — streams `base_url + "=d"` (photos) or `"=dv"` (videos), manages the manifest
+- **Enumeration:** `client.py` — wraps [`gpwc`](https://github.com/xob0t/google_photos_web_client), paginates the library/album API, resolves filenames, original sizes and `dedup_key` via batch info calls
+- **Download:** `downloader.py` — streams `base_url + "=d"` (photos) or `"=dv"` (videos) into a `.part` file, verifies it, manages the manifest, and (optionally) trashes verified originals in batches of 50
 - **UI:** `main.py` — Tkinter GUI, `root.after()` progress polling, systemd-inhibit sleep prevention
 
 ---
@@ -167,6 +226,8 @@ Tkinter UI (main thread)
 - **Sequential downloads** — one file at a time. This is intentional to reduce the chance of rate-limiting or bot detection. Very large libraries will take a long time.
 - **Session expiry** — cookies last a few months. If you get a connection error, click *Login / Re-authenticate*.
 - **Video originals** — the `=dv` download is a high-quality re-encode, not always the raw original file. For guaranteed originals, use Google Takeout manually.
+- **Verification is not a server-side hash** — Google's web API never returns a hash of the stored file, so a download is checked against the size Google reports, the HTTP `Content-Length`, the file signature, and (optionally) a second download. If you need to be certain before deleting, enable the SHA-256 double check.
+- **Deletion can be refused by Google** — trash calls use the same cookie session. When Google silently rejects a write, the item is confirmed absent from the trash, reported as failed, and after three failures in a row deletion stops for the rest of the run (downloads continue).
 
 ---
 

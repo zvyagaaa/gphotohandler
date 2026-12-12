@@ -7,8 +7,8 @@ A Python 3.10+ Tkinter GUI app that downloads a Google Photos library using a re
 | File | Role |
 |------|------|
 | `auth.py` | Playwright browser login → `~/.gphotohandler/cookies.txt` (Netscape format) |
-| `client.py` | Enumerate library/albums via `gpwc.Client`; yields `MediaItem` / `Album` dataclasses |
-| `downloader.py` | Producer-consumer download pipeline; dedup via `.gphoto_manifest.json` |
+| `client.py` | Enumerate library/albums via `gpwc.Client`; yields `MediaItem` / `Album` dataclasses. Also holds the write side: `move_to_trash()`, `media_in_trash()` |
+| `downloader.py` | Producer-consumer download pipeline; verification; dedup via `.gphoto_manifest.json`; optional trash-after-verify |
 | `main.py` | Tkinter `App(tk.Tk)` — all UI; polls `progress_queue` every 200 ms |
 
 Config and cookies are stored under `~/.gphotohandler/`. No environment variables.
@@ -31,8 +31,10 @@ python main.py
 
 ## Key Conventions
 
-- **Progress messages** are dicts on `progress_queue`: `"dl"`, `"enum_done"`, `"enum_error"`, `"done"`.
-- **Deduplication** tracks `media_key` (not filename) in `.gphoto_manifest.json`; use `_unique_path()` to resolve collisions.
+- **Progress messages** are dicts on `progress_queue`: `"dl"`, `"trash"`, `"enum_done"`, `"enum_error"`, `"done"`.
+- **Deduplication** tracks `media_key` (not filename) in `.gphoto_manifest.json`; use `_unique_path()` to resolve collisions. Entry shape: `{"path", "size", "sha256", "verified", "deleted", "deleted_at"}`; load tolerates legacy plain-string entries.
+- **Deletion is destructive and must stay gated** — never call `move_to_trash()` without a passing `verify_file()` + empty `deletion_blocker()`. Photos require a match against the API-reported size; trash writes are always confirmed via `media_in_trash()` (GetItemInfo → `trash_timestamp`), because `MoveToTrash` returns an empty body on success.
+- **Downloads go to `<name>.part`** and are `Path.replace()`d only after the stream ends, so an interrupted run never leaves a file that looks complete.
 - **Download URLs**: photos → `base_url + "=d"`, videos → `base_url + "=dv"`.
 - **Date sub-directory**: `YYYY/YYYY-MM/` computed by `_date_subdir()` from epoch seconds.
 - **Timestamp normalization**: call `_to_seconds()` before any epoch math — the API returns milliseconds when value > 10¹².

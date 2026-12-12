@@ -1,4 +1,5 @@
-"""Download logic: stream files from the Google Photos CDN.
+"""Download logic: stream files from the Google Photos CDN, verify them, and
+optionally move the *verified* originals to the Google Photos trash.
 
 Each photo is fetched at base_url + "=d" (original full-res).
 Each video is fetched at base_url + "=dv" (high-quality transcode).
@@ -6,19 +7,41 @@ Each video is fetched at base_url + "=dv" (high-quality transcode).
 Deduplication strategy
 ----------------------
 * Files are saved into date subfolders: dest_dir/YYYY/YYYY-MM/filename
-* A manifest file (dest_dir/.gphoto_manifest.json) maps media_key → relative
-  path.  Skipping is based on media_key, NOT filename, so two different photos
-  that happen to share a filename are never conflated.
+* A manifest file (dest_dir/.gphoto_manifest.json) maps media_key →
+  {"path", "size", "sha256", "verified", "deleted"}.  Skipping is based on
+  media_key, NOT filename, so two different photos that happen to share a
+  filename are never conflated.
 * On a filename collision within the same date folder (different media_key but
   identical name), a short media_key suffix is appended before the extension:
   IMG_0001_a3f2c1b0.jpg
+* Files that exist on disk without a manifest entry (manifest lost, library
+  copied by hand) are adopted when their size matches the size Google reports
+  for that item.
+
+Verification (why we cannot simply compare hashes with Google)
+--------------------------------------------------------------
+The Google Photos web API never returns a hash of the stored file, so there is
+nothing on the server side to compare a local SHA-256 against. What we can do:
+
+1. compare the local size with the original size Google reports
+   (GetBatchMediaInfo → size) — our strongest reference;
+2. compare with the HTTP Content-Length of the download stream;
+3. check the file's magic bytes/signature (catches truncated or HTML error
+   bodies saved as .jpg);
+4. optionally re-download the item and compare SHA-256 of both copies
+   ("double check", 2× traffic) — the only true hash-vs-server check available.
+
+Every file also gets a SHA-256 recorded in the manifest, which later runs use
+to detect local corruption before anything is deleted on the server.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import queue
 import threading
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
@@ -26,11 +49,16 @@ from typing import Callable
 
 import requests
 
+import client as gphotos_api
 from client import MediaItem
 
 _CHUNK_SIZE = 256 * 1024  # 256 KB read chunks
 _TIMEOUT = 60             # seconds per request
 _MANIFEST_NAME = ".gphoto_manifest.json"
+_TRASH_LOG_NAME = ".gphoto_trash_log.txt"
+
+_TRASH_BATCH = 50                    # dedup_keys per MoveToTrash call
+_MAX_CONSECUTIVE_TRASH_FAILURES = 3  # then stop deleting, keep downloading
 
 _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) "
@@ -41,20 +69,54 @@ _USER_AGENT = (
 
 # ── Manifest helpers ──────────────────────────────────────────────────────────
 
-def _load_manifest(dest_dir: Path) -> dict[str, str]:
-    """Load {media_key: relative_path} manifest from dest_dir."""
+def _load_manifest(dest_dir: Path) -> dict[str, dict]:
+    """Load {media_key: entry} from dest_dir.
+
+    Entries written by older versions are plain relative-path strings; they are
+    upgraded in memory to the dict form.
+    """
     path = dest_dir / _MANIFEST_NAME
-    if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return {}
-    return {}
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+
+    manifest: dict[str, dict] = {}
+    for key, value in raw.items():
+        if isinstance(value, str):
+            manifest[key] = {"path": value}
+        elif isinstance(value, dict) and value.get("path"):
+            manifest[key] = dict(value)
+    return manifest
 
 
-def _save_manifest(dest_dir: Path, manifest: dict[str, str]) -> None:
+def _save_manifest(dest_dir: Path, manifest: dict[str, dict]) -> None:
     path = dest_dir / _MANIFEST_NAME
-    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _append_trash_log(dest_dir: Path, lines: list[str]) -> None:
+    if not lines:
+        return
+    try:
+        with (dest_dir / _TRASH_LOG_NAME).open("a", encoding="utf-8") as fh:
+            for line in lines:
+                fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # ── Path helpers ──────────────────────────────────────────────────────────────
@@ -78,7 +140,211 @@ def _unique_path(folder: Path, filename: str, media_key: str) -> Path:
     return folder / f"{stem}_{media_key[:8]}{ext}"
 
 
-# ── Session ───────────────────────────────────────────────────────────────────
+def _adopt_existing(dest_dir: Path, item: MediaItem) -> Path | None:
+    """Recognise a file that is already on disk without a manifest entry.
+
+    Only trusted when the size matches the size Google reports for this item —
+    a filename match alone would be unsafe (two photos can share a name) and
+    could later authorize deleting the wrong photo on the server.
+    """
+    if not item.size:
+        return None
+    folder = _date_subdir(dest_dir, item.creation_timestamp)
+    stem = Path(item.filename).stem
+    ext = Path(item.filename).suffix
+    candidates = [
+        folder / item.filename,
+        folder / f"{stem}_{item.media_key[:8]}{ext}",
+    ]
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and candidate.stat().st_size == item.size:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+# ── Hashing and verification ──────────────────────────────────────────────────
+
+_SIGNATURES: dict[str, tuple[bytes, ...]] = {
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+    ".bmp": (b"BM",),
+    ".tif": (b"II*\x00", b"MM\x00*"),
+    ".tiff": (b"II*\x00", b"MM\x00*"),
+}
+
+# ISO base media files (HEIC/HEIF/AVIF images and mp4/mov videos) have "ftyp"
+# at offset 4; Matroska/WebM start with the EBML magic; AVI is RIFF….AVI .
+_FTYP_EXTS = {".heic", ".heif", ".avif", ".mp4", ".mov", ".m4v", ".3gp"}
+_MKV_EXTS = {".mkv", ".webm"}
+
+
+def _signature_ok(path: Path) -> bool | None:
+    """True/False when the format is known, None when we have no opinion."""
+    ext = path.suffix.lower()
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return None
+    if len(head) < 12:
+        return False
+    if ext in _FTYP_EXTS:
+        return head[4:8] == b"ftyp"
+    if ext in _MKV_EXTS:
+        return head.startswith(b"\x1a\x45\xdf\xa3")
+    if ext == ".avi":
+        return head.startswith(b"RIFF") and head[8:12] == b"AVI "
+    signatures = _SIGNATURES.get(ext)
+    if not signatures:
+        return None
+    return any(head.startswith(sig) for sig in signatures)
+
+
+def _sha256_of(path: Path) -> tuple[str, int]:
+    """Return (hex sha256, size in bytes) of a file."""
+    digest = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            digest.update(chunk)
+    return digest.hexdigest(), total
+
+
+@dataclass
+class Verification:
+    ok: bool
+    level: str = ""      # "size" | "content-length" | "hash" | ""
+    reason: str = ""
+    sha256: str = ""
+    size: int = 0
+
+
+def _stream_sha256(session: requests.Session, url: str) -> tuple[str, int]:
+    """Download `url` through SHA-256 without touching the disk."""
+    resp = session.get(url, stream=True, timeout=_TIMEOUT)
+    try:
+        resp.raise_for_status()
+        digest = hashlib.sha256()
+        total = 0
+        for chunk in resp.iter_content(chunk_size=_CHUNK_SIZE):
+            if chunk:
+                digest.update(chunk)
+                total += len(chunk)
+        return digest.hexdigest(), total
+    finally:
+        resp.close()
+
+
+def _server_hash_matches(
+    session: requests.Session, item: MediaItem, local_sha: str, local_size: int
+) -> tuple[bool, str]:
+    """Compare the local copy with a fresh download of the same item.
+
+    This is the only way to compare hashes with Google: the web API exposes no
+    hash of the stored file, so "Google's hash" has to be recomputed by
+    fetching the bytes again.
+    """
+    suffix = "=dv" if item.is_video else "=d"
+    try:
+        remote_sha, remote_size = _stream_sha256(session, item.base_url + suffix)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"re-download for hash comparison failed: {exc}"
+    if remote_size != local_size:
+        return False, f"re-download size {remote_size} != local size {local_size}"
+    if remote_sha != local_sha:
+        return False, "SHA-256 differs from Google's copy"
+    return True, ""
+
+
+def verify_file(
+    path: Path,
+    item: MediaItem,
+    *,
+    content_length: int = 0,
+    session: requests.Session | None = None,
+    double_check: bool = False,
+    reference_sha256: str = "",
+) -> Verification:
+    """Check that `path` holds an intact copy of `item`.
+
+    Args:
+        content_length: Content-Length of the stream this file came from.
+        double_check: fetch the item again and compare SHA-256 (the only real
+            hash comparison against Google).
+        reference_sha256: hash recorded when this file was downloaded; a
+            mismatch means the local file changed since then.
+    """
+    if not path.is_file():
+        return Verification(False, "", "file not found")
+    try:
+        sha, size = _sha256_of(path)
+    except OSError as exc:
+        return Verification(False, "", f"file is unreadable: {exc}")
+
+    if size <= 0:
+        return Verification(False, "", "empty file", sha, size)
+
+    signature = _signature_ok(path)
+    if signature is False:
+        return Verification(False, "", f"corrupt signature ({path.suffix})", sha, size)
+
+    if reference_sha256 and sha != reference_sha256:
+        return Verification(
+            False, "", "SHA-256 differs from the value recorded at download", sha, size
+        )
+
+    level = ""
+    if content_length:
+        if content_length != size:
+            return Verification(
+                False, "", f"Content-Length {content_length} != {size} bytes", sha, size
+            )
+        level = "content-length"
+
+    if item.size and not item.is_video:
+        if size != item.size:
+            return Verification(
+                False, "", f"local size {size} != Google size {item.size}", sha, size
+            )
+        level = "size"
+
+    if double_check and session is not None:
+        ok, reason = _server_hash_matches(session, item, sha, size)
+        if not ok:
+            return Verification(False, "", reason, sha, size)
+        level = "hash"
+
+    return Verification(True, level, "", sha, size)
+
+
+def deletion_blocker(ver: Verification, item: MediaItem) -> str:
+    """Return an empty string if the verified copy may be removed from Google."""
+    if not ver.ok:
+        return ver.reason or "file did not pass verification"
+    if not item.dedup_key:
+        return "Google returned no dedup_key for this item"
+    if ver.level in ("size", "hash"):
+        return ""
+    if item.is_video and ver.level == "content-length":
+        # Videos are downloaded as a Google transcode (=dv), so the original
+        # bytes are never on disk; Content-Length is all we can check.
+        return ""
+    return (
+        "no reference size from Google (API size=0) — "
+        "enable the SHA-256 double check"
+    )
+
+
+# ── Session and streaming ─────────────────────────────────────────────────────
 
 def _build_session(cookies_path: Path) -> requests.Session:
     """Return a requests.Session loaded with cookies from cookies.txt."""
@@ -90,27 +356,124 @@ def _build_session(cookies_path: Path) -> requests.Session:
     return session
 
 
+def _stream_to_file(session: requests.Session, url: str, dest: Path) -> tuple[int, int]:
+    """Stream `url` into `dest`; return (bytes written, Content-Length or 0)."""
+    resp = session.get(url, stream=True, timeout=_TIMEOUT)
+    resp.raise_for_status()
+    try:
+        content_length = int(resp.headers.get("Content-Length") or 0)
+    except (TypeError, ValueError):
+        content_length = 0
+    written = 0
+    with dest.open("wb") as fh:
+        for chunk in resp.iter_content(chunk_size=_CHUNK_SIZE):
+            if chunk:
+                fh.write(chunk)
+                written += len(chunk)
+    return written, content_length
+
+
+def _remote_content_length(session: requests.Session, item: MediaItem) -> int:
+    """Best-effort Content-Length for the downloadable file (0 if unknown)."""
+    suffix = "=dv" if item.is_video else "=d"
+    url = item.base_url + suffix
+    try:
+        resp = session.head(url, timeout=_TIMEOUT, allow_redirects=True)
+        if resp.status_code < 400:
+            value = int(resp.headers.get("Content-Length") or 0)
+            if value:
+                return value
+    except Exception:  # noqa: BLE001
+        pass
+    # Fallback for CDNs that refuse HEAD: one ranged GET, total from Content-Range.
+    try:
+        resp = session.get(
+            url, timeout=_TIMEOUT, headers={"Range": "bytes=0-0"}, stream=True
+        )
+        try:
+            if resp.status_code in (200, 206):
+                content_range = resp.headers.get("Content-Range") or ""
+                if "/" in content_range:
+                    total = content_range.rsplit("/", 1)[-1].strip()
+                    if total.isdigit():
+                        return int(total)
+                return int(resp.headers.get("Content-Length") or 0)
+        finally:
+            resp.close()
+    except Exception:  # noqa: BLE001
+        return 0
+    return 0
+
+
 # ── Core download ─────────────────────────────────────────────────────────────
+
+@dataclass
+class DownloadOutcome:
+    rel_path: str = ""
+    path: Path | None = None
+    skipped: bool = False       # already on disk, nothing fetched
+    adopted: bool = False       # recognised on disk without a manifest entry
+    error: str = ""             # hard failure — nothing usable on disk
+    warning: str = ""           # file saved but not verified
+    content_length: int = 0
+    ver: Verification | None = None
+
 
 def download_item(
     session: requests.Session,
     item: MediaItem,
     dest_dir: Path,
-    manifest: dict[str, str],
-) -> tuple[str, bool, str]:
-    """Download one media item.
+    manifest: dict[str, dict],
+    *,
+    double_check: bool = False,
+) -> DownloadOutcome:
+    """Download and verify one media item (or reuse a verified local copy)."""
+    # 1. Manifest hit — skip by media_key, but re-download a damaged file.
+    entry = manifest.get(item.media_key)
+    if entry:
+        existing = dest_dir / str(entry.get("path") or "")
+        try:
+            existing_ok = existing.is_file() and existing.stat().st_size > 0
+            recorded_size = int(entry.get("size") or 0)
+            if existing_ok and (not recorded_size or existing.stat().st_size == recorded_size):
+                size = existing.stat().st_size
+                return DownloadOutcome(
+                    rel_path=str(entry["path"]),
+                    path=existing,
+                    skipped=True,
+                    ver=Verification(
+                        True, str(entry.get("verified") or ""), "",
+                        str(entry.get("sha256") or ""), size,
+                    ),
+                )
+        except (OSError, ValueError, TypeError):
+            pass
+        # Manifest entry exists but the file is missing/truncated — re-download.
 
-    Returns:
-        (relative_path_str, was_skipped, error_message)
-        error_message is empty on success or skip.
-    """
-    # Check manifest first — skip by media_key, not filename.
-    if item.media_key in manifest:
-        existing = dest_dir / manifest[item.media_key]
-        if existing.exists():
-            return manifest[item.media_key], True, ""
-        # Manifest entry exists but file was deleted — re-download.
+    # 2. No manifest entry: adopt a file that is already on disk.
+    adopted = _adopt_existing(dest_dir, item)
+    if adopted is not None:
+        rel_path = adopted.relative_to(dest_dir).as_posix()
+        size = adopted.stat().st_size
+        # Nothing was downloaded from Google for this file, so it is recorded
+        # WITHOUT a reference hash: before it may authorise a deletion, the
+        # delete path has to re-download the item and compare SHA-256.
+        manifest[item.media_key] = {
+            "path": rel_path,
+            "size": size,
+            "sha256": "",
+            "verified": "",
+            "deleted": False,
+            "adopted": True,
+        }
+        signature = _signature_ok(adopted)
+        warning = "" if signature is not False else f"corrupt signature ({adopted.suffix})"
+        return DownloadOutcome(rel_path=rel_path, path=adopted, skipped=True,
+                               adopted=True, warning=warning,
+                               ver=Verification(True, "", "", "", size))
 
+    # 3. Real download, to a temporary file so a crash never leaves a
+    #    half-written file that looks complete.
     folder = _date_subdir(dest_dir, item.creation_timestamp)
     folder.mkdir(parents=True, exist_ok=True)
     dest_path = _unique_path(folder, item.filename, item.media_key)
@@ -118,20 +481,44 @@ def download_item(
 
     suffix = "=dv" if item.is_video else "=d"
     url = item.base_url + suffix
+    part = dest_path.with_name(dest_path.name + ".part")
 
     try:
-        resp = session.get(url, stream=True, timeout=_TIMEOUT)
-        resp.raise_for_status()
-        with open(dest_path, "wb") as fh:
-            for chunk in resp.iter_content(chunk_size=_CHUNK_SIZE):
-                if chunk:
-                    fh.write(chunk)
-        manifest[item.media_key] = rel_path
-        return rel_path, False, ""
+        written, content_length = _stream_to_file(session, url, part)
     except Exception as exc:  # noqa: BLE001
-        dest_path.unlink(missing_ok=True)
-        return item.filename, False, str(exc)
+        part.unlink(missing_ok=True)
+        return DownloadOutcome(rel_path=item.filename, error=str(exc))
 
+    if written <= 0:
+        part.unlink(missing_ok=True)
+        return DownloadOutcome(rel_path=item.filename, error="server returned 0 bytes")
+
+    part.replace(dest_path)
+
+    ver = verify_file(
+        dest_path,
+        item,
+        content_length=content_length,
+        session=session,
+        double_check=double_check,
+    )
+    manifest[item.media_key] = {
+        "path": rel_path,
+        "size": ver.size,
+        "sha256": ver.sha256,
+        "verified": ver.level,
+        "deleted": False,
+    }
+    return DownloadOutcome(
+        rel_path=rel_path,
+        path=dest_path,
+        warning="" if ver.ok else ver.reason,
+        content_length=content_length,
+        ver=ver,
+    )
+
+
+# ── Whole-job pipeline ────────────────────────────────────────────────────────
 
 def run_download_job(
     cookies_path: Path,
@@ -140,6 +527,9 @@ def run_download_job(
     progress_queue: queue.Queue,
     cancel_event: threading.Event,
     on_enumerate_progress: Callable[[int], None] | None = None,
+    delete_after: bool = False,
+    delete_videos: bool = False,
+    double_check: bool = False,
 ) -> None:
     """Execute a download job with concurrent enumeration and downloading.
 
@@ -148,20 +538,167 @@ def run_download_job(
     ahead of the 'downloaded' counter, as it did before pipelining.
 
     Progress queue message shapes:
-      {"phase": "dl",   "done": int, "enumerated": int,
-       "current": str, "status": str, "skipped": int, "errors": int}
-      {"phase": "done", "cancelled": bool,
-       "done": int, "skipped": int, "errors": int}
+      {"phase": "dl",    "done": int, "enumerated": int,
+       "current": str, "status": str, "skipped": int, "errors": int,
+       "trashed": int, "delete_skipped": int}
+      {"phase": "trash", "trashed": int, "failed": int, "reason": str}
+      {"phase": "done",  "cancelled": bool, "done": int, "skipped": int,
+       "errors": int, "trashed": int, "trash_errors": int,
+       "delete_skipped": int, "fatal_error": str|None}
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
     session = _build_session(cookies_path)
     manifest = _load_manifest(dest_dir)
 
     done = skipped = errors = 0
+    trashed = trash_errors = delete_skipped = 0
     # Mutable so the producer thread can update it and the consumer can read it.
     enumerated_count: list[int] = [0]
     producer_error: list[str] = []
     fatal_error: str | None = None
+
+    # Deletion state (only used when delete_after is on).
+    trash_client = None
+    trash_buffer: list[MediaItem] = []
+    consecutive_trash_failures = 0
+    deletion_disabled = ""
+
+    def _flush_trash(reason: str = "") -> None:
+        nonlocal trashed, trash_errors, trash_client, consecutive_trash_failures
+        nonlocal deletion_disabled
+
+        if not trash_buffer or deletion_disabled:
+            return
+        batch = list(trash_buffer)
+        trash_buffer.clear()
+
+        if trash_client is None:
+            try:
+                trash_client = gphotos_api.make_api_client(cookies_path)
+            except Exception as exc:  # noqa: BLE001
+                deletion_disabled = f"API client for deletion unavailable: {exc}"
+                trash_errors += len(batch)
+                progress_queue.put({
+                    "phase": "trash", "trashed": 0, "failed": len(batch),
+                    "reason": deletion_disabled,
+                })
+                return
+
+        keys = [it.dedup_key for it in batch if it.dedup_key]
+        ok, detail = gphotos_api.move_to_trash(trash_client, keys)
+        confirmed: dict[str, bool] = {}
+        if ok:
+            confirmed = gphotos_api.media_in_trash(
+                trash_client, [it.media_key for it in batch]
+            )
+
+        moved = failed = 0
+        log_lines: list[str] = []
+        for it in batch:
+            if confirmed.get(it.media_key):
+                entry = dict(manifest.get(it.media_key) or {})
+                entry["deleted"] = True
+                entry["deleted_at"] = _now_iso()
+                entry.setdefault("path", it.filename)
+                manifest[it.media_key] = entry
+                moved += 1
+                log_lines.append(
+                    f"{_now_iso()}\t{it.media_key}\t{entry.get('path', '')}\t"
+                    f"{entry.get('verified', '')}"
+                )
+            else:
+                failed += 1
+
+        _append_trash_log(dest_dir, log_lines)
+        trashed += moved
+        trash_errors += failed
+
+        if failed and not moved:
+            consecutive_trash_failures += 1
+            if consecutive_trash_failures >= _MAX_CONSECUTIVE_TRASH_FAILURES:
+                deletion_disabled = (
+                    f"deletion stopped after {consecutive_trash_failures} failed "
+                    f"attempts in a row ({detail or 'items did not reach the trash'})"
+                )
+        else:
+            consecutive_trash_failures = 0
+
+        progress_queue.put({
+            "phase": "trash",
+            "trashed": moved,
+            "failed": failed,
+            "reason": deletion_disabled or detail,
+        })
+
+    def _maybe_delete(item: MediaItem, outcome: DownloadOutcome) -> None:
+        nonlocal delete_skipped
+        if not delete_after or deletion_disabled:
+            return
+        if not outcome.rel_path or outcome.path is None or outcome.error:
+            return
+        entry = manifest.get(item.media_key) or {}
+        if entry.get("deleted"):
+            return
+        if item.is_video and not delete_videos:
+            return
+
+        # Re-verify right now: the copy must be intact *at the moment* we are
+        # about to remove the only remaining original from the server.
+        #
+        # A hash recorded at download time is a trusted reference. Files that
+        # were already on disk (downloaded by an older version, adopted from
+        # disk) have no such hash, so comparing hashes with Google means
+        # fetching the item once more — mandatory for them, independent of the
+        # "double check" checkbox.
+        reference_sha = str(entry.get("sha256") or "")
+        compare_with_google = double_check or not reference_sha
+
+        content_length = outcome.content_length
+        if not content_length and (item.is_video or not item.size):
+            content_length = _remote_content_length(session, item)
+
+        if compare_with_google:
+            progress_queue.put({
+                "phase": "dl", "done": done, "enumerated": enumerated_count[0],
+                "current": outcome.rel_path,
+                "status": f"Comparing SHA-256 with Google: {outcome.rel_path}",
+                "skipped": skipped, "errors": errors,
+                "trashed": trashed, "delete_skipped": delete_skipped,
+            })
+
+        ver = verify_file(
+            outcome.path,
+            item,
+            content_length=content_length,
+            session=session,
+            double_check=compare_with_google,
+            reference_sha256=reference_sha,
+        )
+        blocker = deletion_blocker(ver, item)
+        if blocker:
+            delete_skipped += 1
+            progress_queue.put({
+                "phase": "dl",
+                "done": done, "enumerated": enumerated_count[0],
+                "current": outcome.rel_path,
+                "status": f"Kept on Google — {outcome.rel_path}: {blocker}",
+                "skipped": skipped, "errors": errors,
+                "trashed": trashed, "delete_skipped": delete_skipped,
+            })
+            return
+
+        entry = dict(entry)
+        entry.update({
+            "path": outcome.rel_path,
+            "size": ver.size,
+            "sha256": ver.sha256,
+            "verified": ver.level or entry.get("verified") or "",
+            "deleted": False,
+        })
+        manifest[item.media_key] = entry
+        trash_buffer.append(item)
+        if len(trash_buffer) >= _TRASH_BATCH:
+            _flush_trash()
 
     _SENTINEL = object()
     item_queue: queue.Queue = queue.Queue()  # unbounded — MediaItem objects are tiny
@@ -204,27 +741,39 @@ def run_download_job(
             if item is _SENTINEL:
                 break
 
-            rel_path, was_skipped, error = download_item(session, item, dest_dir, manifest)
+            outcome = download_item(
+                session, item, dest_dir, manifest, double_check=double_check
+            )
 
-            if error:
+            if outcome.error:
                 errors += 1
-                status = f"ERROR — {rel_path}: {error}"
-            elif was_skipped:
+                status = f"ERROR — {outcome.rel_path}: {outcome.error}"
+            elif outcome.warning:
+                done += 1
+                verb = "Adopted from disk" if outcome.adopted else "Downloaded"
+                status = f"{verb}, NOT verified: {outcome.rel_path} — {outcome.warning}"
+                _save_manifest(dest_dir, manifest)
+            elif outcome.skipped:
                 skipped += 1
-                status = f"Skipped (exists): {rel_path}"
+                label = "already on disk" if not outcome.adopted else "adopted from disk"
+                status = f"Skipped ({label}): {outcome.rel_path}"
             else:
                 done += 1
-                status = f"Downloaded: {rel_path}"
+                status = f"Downloaded: {outcome.rel_path}"
                 _save_manifest(dest_dir, manifest)
+
+            _maybe_delete(item, outcome)
 
             progress_queue.put({
                 "phase": "dl",
                 "done": done,
                 "enumerated": enumerated_count[0],
-                "current": rel_path,
+                "current": outcome.rel_path,
                 "status": status,
                 "skipped": skipped,
                 "errors": errors,
+                "trashed": trashed,
+                "delete_skipped": delete_skipped,
             })
     except Exception as exc:  # noqa: BLE001
         fatal_error = str(exc)
@@ -234,6 +783,11 @@ def run_download_job(
     if producer_error and not fatal_error:
         fatal_error = f"Enumeration error: {producer_error[0]}"
 
+    # Pending deletions are only flushed on a clean finish: if the user
+    # cancelled, leave the remaining originals untouched on the server.
+    if delete_after and not cancel_event.is_set():
+        _flush_trash()
+
     _save_manifest(dest_dir, manifest)
     progress_queue.put({
         "phase": "done",
@@ -241,5 +795,9 @@ def run_download_job(
         "done": done,
         "skipped": skipped,
         "errors": errors,
+        "trashed": trashed,
+        "trash_errors": trash_errors,
+        "delete_skipped": delete_skipped,
+        "deletion_disabled": deletion_disabled,
         "fatal_error": fatal_error,
     })

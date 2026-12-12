@@ -1,7 +1,11 @@
 """Google Photos library/album enumeration via the gpwc batchexecute client.
 
-LibraryItem and AlbumItem from gpwc do not include filenames, so we batch-fetch
-them via GetBatchMediaInfo before yielding each MediaItem.
+LibraryItem and AlbumItem from gpwc do not include filenames or original file
+sizes, so we batch-fetch them via GetBatchMediaInfo before yielding each
+MediaItem.
+
+This module also exposes the two write-side helpers used by the "delete after
+verified download" path: move_to_trash() and media_in_trash().
 """
 
 from __future__ import annotations
@@ -32,6 +36,15 @@ class MediaItem:
     base_url: str           # lh3.googleusercontent.com/… — append =d or =dv
     creation_timestamp: int  # Unix epoch seconds
     is_video: bool
+    # Needed to delete the item later; empty if the API did not provide it.
+    dedup_key: str = ""
+    # Original size in bytes as reported by GetBatchMediaInfo (0 = unknown).
+    # This is our only trustworthy reference for verifying a download, because
+    # the web API never exposes a hash of the stored file.
+    size: int = 0
+    # True when the stored copy is the untouched original (not re-encoded by
+    # Google to "Storage saver" quality).
+    is_original_quality: bool = False
 
 
 @dataclass
@@ -46,6 +59,13 @@ class Album:
 _BATCH_SIZE = 50  # items per GetBatchMediaInfo call
 
 
+@dataclass
+class _MediaInfo:
+    filename: str
+    size: int
+    is_original_quality: bool
+
+
 def _make_client(cookies_path: Path):
     """Instantiate gpwc.Client; raises RuntimeError if authentication fails."""
     try:
@@ -58,19 +78,32 @@ def _make_client(cookies_path: Path):
         ) from exc
 
 
-def _fetch_filenames(gpwc_client, media_keys: list[str]) -> dict[str, str]:
-    """Return {media_key: filename} for a list of media keys."""
+def _fetch_media_info(gpwc_client, media_keys: list[str]) -> dict[str, _MediaInfo]:
+    """Return {media_key: _MediaInfo} for a list of media keys."""
     from gpwc import payloads  # type: ignore
 
-    result: dict[str, str] = {}
+    result: dict[str, _MediaInfo] = {}
     for i in range(0, len(media_keys), _BATCH_SIZE):
         chunk = media_keys[i : i + _BATCH_SIZE]
         resp = payloads.GetBatchMediaInfo(chunk).execute(gpwc_client)
         if resp.success and resp.data:
             for info in resp.data:
-                if info.file_name:
-                    result[info.media_key] = info.file_name
+                if info.media_key:
+                    result[info.media_key] = _MediaInfo(
+                        filename=info.file_name or "",
+                        size=info.size or 0,
+                        is_original_quality=bool(info.is_original_quality),
+                    )
     return result
+
+
+def _fetch_filenames(gpwc_client, media_keys: list[str]) -> dict[str, str]:
+    """Return {media_key: filename} for a list of media keys."""
+    return {
+        key: info.filename
+        for key, info in _fetch_media_info(gpwc_client, media_keys).items()
+        if info.filename
+    }
 
 
 def _fallback_filename(media_key: str, is_video: bool) -> str:
@@ -78,7 +111,25 @@ def _fallback_filename(media_key: str, is_video: bool) -> str:
     return f"{media_key}{ext}"
 
 
-# ── Public API ────────────────────────────────────────────────────────────────
+def _build_item(item, info: _MediaInfo | None, is_video: bool) -> MediaItem:
+    """Build a MediaItem from a gpwc LibraryItem/AlbumItem plus its batch info."""
+    media_key = item.media_key
+    filename = (info.filename if info and info.filename else "")
+    if not filename:
+        filename = _fallback_filename(media_key, is_video)
+    return MediaItem(
+        media_key=media_key,
+        filename=filename,
+        base_url=item.thumbnail_url,
+        creation_timestamp=_to_seconds(item.creation_timestamp or item.timestamp or 0),
+        is_video=is_video,
+        dedup_key=getattr(item, "dedup_key", None) or "",
+        size=(info.size if info else 0) or 0,
+        is_original_quality=bool(info.is_original_quality) if info else False,
+    )
+
+
+# ── Public API: read ──────────────────────────────────────────────────────────
 
 def list_albums(
     cookies_path: Path,
@@ -143,7 +194,7 @@ def list_all_media(
 
         page_items = resp.data.items
         media_keys = [item.media_key for item in page_items]
-        filenames = _fetch_filenames(client, media_keys)
+        infos = _fetch_media_info(client, media_keys)
 
         for item in page_items:
             if cancel_event and cancel_event.is_set():
@@ -161,17 +212,7 @@ def list_all_media(
             if media_type == "VIDEO" and not is_video:
                 continue
 
-            filename = filenames.get(
-                item.media_key,
-                _fallback_filename(item.media_key, is_video),
-            )
-            yield MediaItem(
-                media_key=item.media_key,
-                filename=filename,
-                base_url=item.thumbnail_url,
-                creation_timestamp=ts,
-                is_video=is_video,
-            )
+            yield _build_item(item, infos.get(item.media_key), is_video)
             count += 1
             if progress_cb:
                 progress_cb(count)
@@ -208,7 +249,7 @@ def list_album_media(
 
         page_items = resp.data.items
         media_keys = [item.media_key for item in page_items]
-        filenames = _fetch_filenames(client, media_keys)
+        infos = _fetch_media_info(client, media_keys)
 
         for item in page_items:
             if cancel_event and cancel_event.is_set():
@@ -220,18 +261,7 @@ def list_album_media(
             if media_type == "VIDEO" and not is_video:
                 continue
 
-            ts = _to_seconds(item.creation_timestamp or item.timestamp or 0)
-            filename = filenames.get(
-                item.media_key,
-                _fallback_filename(item.media_key, is_video),
-            )
-            yield MediaItem(
-                media_key=item.media_key,
-                filename=filename,
-                base_url=item.thumbnail_url,
-                creation_timestamp=ts,
-                is_video=is_video,
-            )
+            yield _build_item(item, infos.get(item.media_key), is_video)
             count += 1
             if progress_cb:
                 progress_cb(count)
@@ -239,3 +269,51 @@ def list_album_media(
         page_id = resp.data.next_page_id
         if not page_id:
             return
+
+
+# ── Public API: write (destructive — used only by the verified-delete path) ───
+
+def make_api_client(cookies_path: Path):
+    """Create a gpwc.Client for write calls; raises RuntimeError on bad cookies."""
+    return _make_client(cookies_path)
+
+
+def move_to_trash(api_client, dedup_keys: list[str]) -> tuple[bool, str]:
+    """Move items to the Google Photos trash (recoverable for 30 days).
+
+    The batchexecute write RPCs frequently answer with an empty body, so the
+    returned success flag alone is not proof. Always confirm with
+    media_in_trash() before considering an item gone.
+    """
+    from gpwc import payloads  # type: ignore
+
+    try:
+        resp = payloads.MoveToTrash(list(dedup_keys)).execute(api_client)
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+    # `success` is False when the response body is empty/falsy, which happens
+    # for successful writes too; treat "no exception" as "maybe done".
+    return bool(resp.success or resp.data is not None), ""
+
+
+_VERIFY_CHUNK = 10  # GetItemInfo payloads per HTTP request
+
+
+def media_in_trash(api_client, media_keys: list[str]) -> dict[str, bool]:
+    """Return {media_key: is_in_trash} using batched GetItemInfo calls."""
+    from gpwc import payloads  # type: ignore
+
+    result: dict[str, bool] = {}
+    for i in range(0, len(media_keys), _VERIFY_CHUNK):
+        chunk = media_keys[i : i + _VERIFY_CHUNK]
+        try:
+            responses = api_client.send_api_request(
+                [payloads.GetItemInfo(key) for key in chunk]
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        for key, resp in zip(chunk, responses):
+            if resp.success and resp.data is not None:
+                result[key] = bool(getattr(resp.data, "trash_timestamp", None))
+    return result
