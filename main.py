@@ -434,8 +434,10 @@ class App(tk.Tk):
             ):
                 return
 
-        # Determine source iterator.
-        if self._source_var.get() == "album":
+        # Determine source (and the album key, if any).
+        is_album = self._source_var.get() == "album"
+        album_key: str | None = None
+        if is_album:
             album_label = self._album_var.get()
             if album_label == _ALBUM_PLACEHOLDER:
                 messagebox.showwarning("No album selected", "Please select an album.")
@@ -447,6 +449,28 @@ class App(tk.Tk):
             except (ValueError, IndexError):
                 messagebox.showerror("Album error", "Could not find the selected album.")
                 return
+
+        # Continue an interrupted run of the *same* selection: the listing is
+        # ordered by date, so a saved date is enough to pick up where it stopped.
+        state_meta: dict | None = None
+        resume_ts: int | None = None
+        previous_state: dict | None = None
+        if not is_album:
+            state_meta = {
+                "source": "library",
+                "start_ts": start_ts,
+                "end_ts": end_ts,
+                "media_type": media_type,
+            }
+            previous_state = downloader.read_resume_state(dest_dir)
+            if previous_state:
+                if previous_state.get("meta") == state_meta:
+                    resume_ts = int(previous_state["frontier_ts"])
+                else:
+                    downloader.clear_resume_state(dest_dir)
+                    self._log_line("Saved bookmark ignored — the selection changed.")
+
+        if is_album:
             items_iter = gphotos_client.list_album_media(
                 auth.COOKIES_PATH,
                 album_media_key=album_key,
@@ -460,6 +484,7 @@ class App(tk.Tk):
                 end_ts=end_ts,
                 media_type=media_type,
                 cancel_event=self._cancel_event,
+                resume_ts=resume_ts,
             )
 
         # Clear progress UI and start.
@@ -472,6 +497,11 @@ class App(tk.Tk):
         self._cancel_btn.config(state="normal")
         self._log_line("─" * 50)
         self._log_line(f"Starting download → {dest_dir}")
+        if resume_ts and previous_state:
+            self._log_line(
+                f"Resuming from {date.fromtimestamp(resume_ts).isoformat()} "
+                f"({previous_state.get('processed', 0)} item(s) already processed)"
+            )
         if delete_after:
             self._log_line(
                 "Deletion ON — verified files are moved to the Google Photos trash"
@@ -491,6 +521,7 @@ class App(tk.Tk):
                 "delete_after": delete_after,
                 "delete_videos": delete_videos,
                 "double_check": double_check,
+                "state_meta": state_meta,
             },
             daemon=True,
         )

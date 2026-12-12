@@ -168,6 +168,7 @@ def list_all_media(
     media_type: str = "ALL",
     progress_cb: Callable[[int], None] | None = None,
     cancel_event: threading.Event | None = None,
+    resume_ts: int | None = None,
 ) -> Iterator[MediaItem]:
     """Yield every MediaItem in the library, applying optional filters.
 
@@ -177,12 +178,16 @@ def list_all_media(
         media_type: One of "ALL", "PHOTO", "VIDEO".
         progress_cb: Called with a running count of items yielded so far.
         cancel_event: Set this to abort the iteration early.
+        resume_ts: Continue an interrupted run — the listing starts at this
+            timestamp and walks backwards, so already-processed items are not
+            listed again. The API takes milliseconds; we send seconds * 1000.
     """
     from gpwc import payloads  # type: ignore
 
     client = _make_client(cookies_path)
     page_id = None
     count = 0
+    first_page = True
     # Google can keep handing out pages after the library is exhausted (an
     # expired page token makes it serve the same items again). Without these
     # guards the enumeration never ends: the counter climbs forever while every
@@ -194,7 +199,14 @@ def list_all_media(
         if cancel_event and cancel_event.is_set():
             return
 
-        resp = payloads.GetLibraryPageByTakenDate(page_id=page_id).execute(client)
+        first_page_kwargs = {}
+        if first_page and resume_ts:
+            first_page_kwargs["timestamp"] = int(resume_ts) * 1000
+        first_page = False
+
+        resp = payloads.GetLibraryPageByTakenDate(
+            page_id=page_id, **first_page_kwargs
+        ).execute(client)
         if not resp.success or not resp.data or not resp.data.items:
             return
 

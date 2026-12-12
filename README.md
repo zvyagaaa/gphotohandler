@@ -39,6 +39,7 @@ This app works around the restriction by:
 - **Optional verified delete** — after a download passes verification, the original can be moved to the Google Photos trash (see below)
 - **Date-organised output** — files saved as `YYYY/YYYY-MM/filename` automatically
 - **Resume support** — interrupted downloads pick up where they left off
+- **Resume after a crash or a closed window too** — the last processed date is saved, so a restart lists the library from that point instead of re-walking 50k items
 - **Pipelined** — downloading starts immediately while the library is still being enumerated
 - **Loop-safe listing** — stops when Google repeats a page or a `next_page_id`, so an exhausted library can never turn into an endless run
 - **Sleep prevention** — blocks system sleep/idle via `systemd-inhibit` for the duration of the download
@@ -124,6 +125,27 @@ The session is saved to `~/.gphotohandler/` and reused on future runs. You only 
 
 Hit **Start Download** — progress is shown live. Click **Cancel** to stop cleanly.
 
+### Resuming an interrupted run
+
+The library listing is ordered by date, and `GetLibraryPageByTakenDate` accepts
+a timestamp cursor, so the app only has to remember **the oldest date it has
+fully processed**. That bookmark is written to `.gphoto_resume.json` every 25
+items (and at the end of an interrupted run), then on the next start the listing
+begins at that date and walks further back:
+
+```
+[14:02:11] Resuming from 2019-04-18 (21430 item(s) already processed)
+```
+
+Rules:
+
+- the bookmark is tied to the selection (source, date range, media type); if you
+  change any of them the bookmark is dropped and the run starts from the top;
+- a clean finish deletes the bookmark, a cancel or a crash keeps it;
+- files that fall on the boundary date are listed again and skipped through the
+  manifest, so a resume can never duplicate work or lose items;
+- album downloads do not use a bookmark (albums have no date cursor).
+
 ---
 
 ## Optional: delete from Google Photos after a verified download
@@ -204,8 +226,9 @@ left 16366/37368 · eta ~8h 15m · 33.0/min · done 12000 · skip 9000 · cmp 90
 ├── 2024/
 │   └── 2024-01/
 │       └── IMG_0001.jpg
-└── .gphoto_manifest.json   ← media_key → {path, size, sha256, deleted}
-                              (resume/dedup + proof the file was verified)
+├── .gphoto_manifest.json   ← media_key → {path, size, sha256, deleted}
+│                              (resume/dedup + proof the file was verified)
+└── .gphoto_resume.json     ← date bookmark of an unfinished run (deleted on success)
 ```
 
 ---

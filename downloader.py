@@ -57,6 +57,10 @@ _CHUNK_SIZE = 256 * 1024  # 256 KB read chunks
 _TIMEOUT = 60             # seconds per request
 _MANIFEST_NAME = ".gphoto_manifest.json"
 _TRASH_LOG_NAME = ".gphoto_trash_log.txt"
+_STATE_NAME = ".gphoto_resume.json"
+
+_STATE_SAVE_EVERY = 25      # items between resume-state writes
+_STATE_SAVE_SECONDS = 30.0  # or this many seconds, whichever comes first
 
 _TRASH_BATCH = 50                    # dedup_keys per MoveToTrash call
 _MAX_CONSECUTIVE_TRASH_FAILURES = 3  # then stop deleting, keep downloading
@@ -117,6 +121,22 @@ def _append_trash_log(dest_dir: Path, lines: list[str]) -> None:
                 fh.write(line + "\n")
     except OSError:
         pass
+
+
+def read_resume_state(dest_dir: Path) -> dict | None:
+    """Return the saved progress of an interrupted run, if any."""
+    path = dest_dir / _STATE_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or not data.get("frontier_ts"):
+        return None
+    return data
+
+
+def clear_resume_state(dest_dir: Path) -> None:
+    (dest_dir / _STATE_NAME).unlink(missing_ok=True)
 
 
 def _now_iso() -> str:
@@ -659,6 +679,7 @@ def run_download_job(
     delete_after: bool = False,
     delete_videos: bool = False,
     double_check: bool = False,
+    state_meta: dict | None = None,
 ) -> None:
     """Execute a download job with concurrent enumeration and downloading.
 
@@ -690,6 +711,45 @@ def run_download_job(
         total = enumerated_count[0]
         eta = (total - processed) / rate if rate > 0 and total > processed else None
         return {"processed": processed, "rate": rate, "eta": eta}
+
+    # Resume bookkeeping: remember how far back the processed items reach, so a
+    # restarted run can list the library from that date instead of the top.
+    frontier_ts: int | None = None
+    state_path = dest_dir / _STATE_NAME
+    state_items_since_save = 0
+    state_saved_at = time.monotonic()
+
+    def _save_state(force: bool = False) -> None:
+        nonlocal state_items_since_save, state_saved_at
+        if state_meta is None or frontier_ts is None:
+            return
+        now = time.monotonic()
+        if not force:
+            if state_items_since_save < _STATE_SAVE_EVERY and now - state_saved_at < _STATE_SAVE_SECONDS:
+                return
+        try:
+            payload = {
+                "frontier_ts": int(frontier_ts),
+                "processed": done + skipped + errors,
+                "updated_at": _now_iso(),
+                "meta": state_meta,
+            }
+            tmp = state_path.with_name(state_path.name + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(state_path)
+            state_items_since_save = 0
+            state_saved_at = now
+        except OSError:
+            pass
+
+    def _note_item(item: MediaItem) -> None:
+        """Track the oldest processed date and persist progress now and then."""
+        nonlocal frontier_ts, state_items_since_save
+        ts = int(item.creation_timestamp or 0)
+        if ts:
+            frontier_ts = ts if frontier_ts is None else min(frontier_ts, ts)
+        state_items_since_save += 1
+        _save_state()
     # Mutable so the producer thread can update it and the consumer can read it.
     enumerated_count: list[int] = [0]
     producer_error: list[str] = []
@@ -949,6 +1009,7 @@ def run_download_job(
                 _save_manifest(dest_dir, manifest)
 
             _maybe_delete(item, outcome)
+            _note_item(item)
 
             progress_queue.put({
                 "phase": "dl",
@@ -975,6 +1036,12 @@ def run_download_job(
     # cancelled, leave the remaining originals untouched on the server.
     if delete_after and not cancel_event.is_set():
         _flush_trash()
+
+    if state_meta is not None:
+        if cancel_event.is_set() or fatal_error:
+            _save_state(force=True)  # interrupted — keep the bookmark
+        else:
+            clear_resume_state(dest_dir)  # finished — nothing left to resume
 
     _save_manifest(dest_dir, manifest)
     progress_queue.put({

@@ -5,6 +5,8 @@ __pycache__/
 # Manifest and downloaded files (user-specific)
 .gphoto_manifest.json
 .gphoto_manifest.json.tmp
+.gphoto_resume.json
+.gphoto_resume.json.tmp
 .gphoto_trash_log.txt
 
 # Local run logs
