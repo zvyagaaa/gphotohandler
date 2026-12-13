@@ -9,6 +9,7 @@ them as photos.google.com/u/0/, /u/1/, /u/2/ ... and gpwc takes the same number 
 from __future__ import annotations
 
 import json
+import re
 import time
 import threading
 from pathlib import Path
@@ -21,6 +22,8 @@ ACCOUNTS_PATH = CONFIG_DIR / "accounts.json"
 
 GOOGLE_PHOTOS_URL = "https://photos.google.com"
 # Even with a live session this URL makes Google show the account chooser.
+_ACCOUNT_SLOT_RE = re.compile(r"/u/(\d+)/")
+_LOGIN_TIMEOUT = 15 * 60  # the browser may stay open this long
 ADD_ACCOUNT_URL = (
     "https://accounts.google.com/AddSession"
     "?continue=https%3A%2F%2Fphotos.google.com"
@@ -53,11 +56,28 @@ def do_login(
     thread.start()
 
 
+def _is_photos_url(url: str) -> bool:
+    return (
+        "photos.google.com" in url
+        and "accounts.google.com" not in url
+        and "myaccount.google.com" not in url
+    )
+
+
+def _account_slot(url: str) -> int | None:
+    """Return N for photos.google.com/u/N/, or None."""
+    match = _ACCOUNT_SLOT_RE.search(url or "")
+    return int(match.group(1)) if match else None
+
+
 def _login_thread(on_complete: Callable, on_error: Callable, add_account: bool = False) -> None:
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
 
+        import applog  # local import: auth is imported before the log is set up
+
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        cookies: list[dict] = []
 
         with sync_playwright() as p:
             ctx = p.chromium.launch_persistent_context(
@@ -66,30 +86,59 @@ def _login_thread(on_complete: Callable, on_error: Callable, add_account: bool =
                 args=["--disable-blink-features=AutomationControlled"],
                 no_viewport=True,
             )
+            try:
+                # A persistent profile can restore the previous tabs; keep one so
+                # the flow is predictable.
+                for extra in ctx.pages[1:]:
+                    try:
+                        extra.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                target = ADD_ACCOUNT_URL if add_account else GOOGLE_PHOTOS_URL
+                applog.log(f"login: opening {target}")
+                page.goto(target, wait_until="domcontentloaded")
 
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.goto(
-                ADD_ACCOUNT_URL if add_account else GOOGLE_PHOTOS_URL,
-                wait_until="domcontentloaded",
-            )
+                deadline = time.monotonic() + _LOGIN_TIMEOUT
+                last_url = ""
+                while True:
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(
+                            f"the login window stayed open for {_LOGIN_TIMEOUT // 60} minutes"
+                        )
+                    try:
+                        if page.is_closed():
+                            break
+                        url = page.url
+                        cookies = ctx.cookies() or cookies
+                    except Exception:  # noqa: BLE001 — the whole browser is gone
+                        break
+                    if url != last_url:
+                        last_url = url
+                        applog.log(f"login: {url[:140]}")
 
-            # Wait until the user lands on Google Photos (not login/consent pages).
-            while True:
-                if page.is_closed():
-                    raise RuntimeError("Browser was closed before login completed.")
-                url = page.url
-                if (
-                    "photos.google.com" in url
-                    and "accounts.google.com" not in url
-                    and "myaccount.google.com" not in url
-                ):
-                    break
-                time.sleep(1)
+                    if add_account:
+                        # The user is driving: pick the account (or add one) and
+                        # close the window when done. Finishing automatically is
+                        # unreliable because Google may bounce straight back to
+                        # /u/0/ before anything is added.
+                        pass
+                    elif _is_photos_url(url):
+                        break
+                    time.sleep(1)
 
-            # Small delay to let any post-login redirects settle.
-            page.wait_for_timeout(2000)
-            cookies = ctx.cookies()
-            ctx.close()
+                try:
+                    cookies = ctx.cookies() or cookies
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                try:
+                    ctx.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if not cookies:
+            raise RuntimeError("Browser was closed before login completed.")
 
         _save_netscape_cookies(cookies, COOKIES_PATH)
         on_complete()

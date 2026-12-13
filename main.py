@@ -385,7 +385,8 @@ class App(tk.Tk):
         if not auth.is_authenticated():
             self._on_login()
             return
-        self._log_line("Opening the Google account chooser — sign in with the other account…")
+        self._accounts_before_switch = len(self._accounts)
+        self._log_line("Opening the Google account chooser — sign in, then close the browser window")
         self._auth_status_var.set("Switching account…")
         self._login_btn.config(state="disabled")
         auth.do_login(
@@ -397,7 +398,7 @@ class App(tk.Tk):
     def _on_switch_complete(self) -> None:
         self._login_btn.config(state="normal")
         self._auth_status_var.set("● Logged in")
-        self._log_line("Account added — detecting accounts…")
+        self._log_line("Browser closed — saving the session and detecting accounts…")
         self._refresh_accounts_async(select_last=True)
 
     def _refresh_accounts_async(self, select_last: bool = False) -> None:
@@ -431,6 +432,11 @@ class App(tk.Tk):
         self._log_line(
             f"Accounts: {', '.join(labels)} — using {labels[position]} (/u/{index}/)"
         )
+        if select_last and len(found) <= getattr(self, "_accounts_before_switch", 0):
+            self._log_line(
+                "No new account appeared — the browser was probably closed before signing in. "
+                "Try Switch account again and finish the sign-in."
+            )
 
     def _current_account(self) -> tuple[int, str]:
         accounts = self._accounts or auth.load_accounts().get("accounts", [])
