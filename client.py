@@ -11,6 +11,7 @@ verified download" path: move_to_trash() and media_in_trash().
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
@@ -57,6 +58,7 @@ class Album:
 # ── Internal helpers ──────────────────────────────────────────────────────────
 
 _BATCH_SIZE = 50  # items per GetBatchMediaInfo call
+_PAGE_RETRY_DELAY = 2.0  # seconds before retrying a failed page request
 
 
 @dataclass
@@ -237,9 +239,28 @@ def list_all_media(
             first_page_kwargs["timestamp"] = int(resume_ts) * 1000
         first_page = False
 
-        resp = payloads.GetLibraryPageByTakenDate(
-            page_id=page_id, **first_page_kwargs
-        ).execute(client)
+        try:
+            resp = payloads.GetLibraryPageByTakenDate(
+                page_id=page_id, **first_page_kwargs
+            ).execute(client)
+        except TypeError:
+            # gpwc's parser chokes on a null page, and Google answers exactly
+            # that when the cursor points before the oldest item (or the page
+            # token is dead). Either way there is nothing more to list.
+            return
+        except Exception:
+            if cancel_event and cancel_event.is_set():
+                return
+            time.sleep(_PAGE_RETRY_DELAY)
+            try:
+                resp = payloads.GetLibraryPageByTakenDate(
+                    page_id=page_id, **first_page_kwargs
+                ).execute(client)
+            except TypeError:
+                return
+            except Exception:
+                raise
+
         if not resp.success or not resp.data or not resp.data.items:
             return
 
@@ -250,7 +271,10 @@ def list_all_media(
         seen_keys.update(item.media_key for item in page_items)
 
         media_keys = [item.media_key for item in fresh_items]
-        infos = _fetch_media_info(client, media_keys)
+        try:
+            infos = _fetch_media_info(client, media_keys)
+        except Exception:  # noqa: BLE001 — fall back to media_key names
+            infos = {}
 
         for item in fresh_items:
             if cancel_event and cancel_event.is_set():
@@ -299,10 +323,27 @@ def list_album_media(
         if cancel_event and cancel_event.is_set():
             return
 
-        resp = payloads.GetAlbumPage(
-            media_key=album_media_key,
-            page_id=page_id,
-        ).execute(client)
+        try:
+            resp = payloads.GetAlbumPage(
+                media_key=album_media_key,
+                page_id=page_id,
+            ).execute(client)
+        except TypeError:
+            return  # null page from the API — nothing left in this album
+        except Exception:
+            if cancel_event and cancel_event.is_set():
+                return
+            time.sleep(_PAGE_RETRY_DELAY)
+            try:
+                resp = payloads.GetAlbumPage(
+                    media_key=album_media_key,
+                    page_id=page_id,
+                ).execute(client)
+            except TypeError:
+                return
+            except Exception:
+                raise
+
         if not resp.success or not resp.data or not resp.data.items:
             return
 
@@ -313,7 +354,10 @@ def list_album_media(
         seen_keys.update(item.media_key for item in page_items)
 
         media_keys = [item.media_key for item in fresh_items]
-        infos = _fetch_media_info(client, media_keys)
+        try:
+            infos = _fetch_media_info(client, media_keys)
+        except Exception:  # noqa: BLE001 — fall back to media_key names
+            infos = {}
 
         for item in fresh_items:
             if cancel_event and cancel_event.is_set():
