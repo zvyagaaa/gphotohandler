@@ -1,8 +1,14 @@
 """Authentication helpers: launch a persistent Chrome context, wait for Google
-login, then export cookies in Netscape format for use by gpwc.Client."""
+login, then export cookies in Netscape format for use by gpwc.Client.
+
+One Chromium profile can hold several Google accounts at once: Google addresses
+them as photos.google.com/u/0/, /u/1/, /u/2/ ... and gpwc takes the same number as
+`account_index`. The chosen one is remembered in accounts.json.
+"""
 
 from __future__ import annotations
 
+import json
 import time
 import threading
 from pathlib import Path
@@ -11,8 +17,14 @@ from typing import Callable
 CONFIG_DIR = Path.home() / ".gphotohandler"
 CHROME_PROFILE_DIR = CONFIG_DIR / "chrome_profile"
 COOKIES_PATH = CONFIG_DIR / "cookies.txt"
+ACCOUNTS_PATH = CONFIG_DIR / "accounts.json"
 
 GOOGLE_PHOTOS_URL = "https://photos.google.com"
+# Even with a live session this URL makes Google show the account chooser.
+ADD_ACCOUNT_URL = (
+    "https://accounts.google.com/AddSession"
+    "?continue=https%3A%2F%2Fphotos.google.com"
+)
 
 
 def is_authenticated() -> bool:
@@ -23,18 +35,21 @@ def is_authenticated() -> bool:
 def do_login(on_complete: Callable[[], None], on_error: Callable[[str], None]) -> None:
     """Open a visible Chrome window so the user can log in to Google Photos.
 
+    With add_account=True Google is asked for the account chooser instead, so a
+    second account can be added to the same profile.
+
     Runs in a daemon thread to avoid blocking the Tkinter event loop.
     Calls on_complete() on success or on_error(message) on failure.
     """
     thread = threading.Thread(
         target=_login_thread,
-        args=(on_complete, on_error),
+        args=(on_complete, on_error, add_account),
         daemon=True,
     )
     thread.start()
 
 
-def _login_thread(on_complete: Callable, on_error: Callable) -> None:
+def _login_thread(on_complete: Callable, on_error: Callable, add_account: bool = False) -> None:
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
 
@@ -49,7 +64,10 @@ def _login_thread(on_complete: Callable, on_error: Callable) -> None:
             )
 
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.goto(GOOGLE_PHOTOS_URL, wait_until="domcontentloaded")
+            page.goto(
+                ADD_ACCOUNT_URL if add_account else GOOGLE_PHOTOS_URL,
+                wait_until="domcontentloaded",
+            )
 
             # Wait until the user lands on Google Photos (not login/consent pages).
             while True:
@@ -94,3 +112,93 @@ def _save_netscape_cookies(cookies: list[dict], path: Path) -> None:
             f"{secure}\t{expires}\t{name}\t{value}\n"
         )
     path.write_text("".join(lines), encoding="utf-8")
+
+
+# ── Multiple accounts ─────────────────────────────────────────────────────────
+
+def load_accounts() -> dict:
+    """Return {"accounts": [{"index": int, "email": str}], "selected": int}."""
+    try:
+        data = json.loads(ACCOUNTS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        data = None
+    if isinstance(data, dict) and isinstance(data.get("accounts"), list):
+        accounts = [
+            account
+            for account in data["accounts"]
+            if isinstance(account, dict) and isinstance(account.get("index"), int)
+        ]
+        selected = data.get("selected", 0)
+        if not isinstance(selected, int):
+            selected = 0
+        return {"accounts": accounts, "selected": selected}
+    return {"accounts": [], "selected": 0}
+
+
+def save_accounts(data: dict) -> None:
+    try:
+        ACCOUNTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ACCOUNTS_PATH.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def selected_account_index() -> int:
+    accounts = load_accounts()
+    selected = accounts.get("selected", 0)
+    return selected if isinstance(selected, int) else 0
+
+
+def selected_account_email() -> str:
+    accounts = load_accounts()
+    for account in accounts.get("accounts", []):
+        if account.get("index") == accounts.get("selected", 0):
+            return str(account.get("email") or "")
+    return ""
+
+
+def set_selected_account_index(index: int) -> None:
+    data = load_accounts()
+    data["selected"] = int(index)
+    save_accounts(data)
+
+
+def detect_accounts(max_index: int = 5) -> list[dict]:
+    """Ask Google which accounts the saved cookies belong to (needs network).
+
+    gpwc addresses accounts as /u/0/, /u/1/, ... — the same number the app uses
+    as account_index.
+    """
+    accounts: list[dict] = []
+    if not is_authenticated():
+        return accounts
+    try:
+        from gpwc import Client  # type: ignore
+    except Exception:  # noqa: BLE001
+        return accounts
+
+    for index in range(max_index):
+        try:
+            client = Client(str(COOKIES_PATH), log_level="ERROR", account_index=index)
+            email = str(client.global_data.get("oPEP7c") or "").strip()
+        except Exception:  # noqa: BLE001
+            if index == 0:
+                break
+            continue
+        accounts.append({"index": index, "email": email or f"account {index}"})
+    return accounts
+
+
+def refresh_accounts(max_index: int = 5) -> list[dict]:
+    """Detect accounts and keep the previous selection when it still exists."""
+    previous = selected_account_index()
+    found = detect_accounts(max_index)
+    indexes = {account["index"] for account in found}
+    if previous in indexes:
+        selected = previous
+    else:
+        selected = found[0]["index"] if found else 0
+    save_accounts({"accounts": found, "selected": selected})
+    return found

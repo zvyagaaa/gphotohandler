@@ -108,6 +108,7 @@ class App(tk.Tk):
 
         # State
         self._albums: list[gphotos_client.Album] = []
+        self._accounts: list[dict] = []
         self._progress_queue: queue.Queue = queue.Queue()
         self._cancel_event: threading.Event = threading.Event()
         self._job_thread: threading.Thread | None = None
@@ -157,6 +158,14 @@ class App(tk.Tk):
             account_frame, text="Login / Re-authenticate", command=self._on_login
         )
         self._login_btn.pack(side="right", padx=8, pady=6)
+
+        ttk.Button(
+            account_frame, text="Switch account", command=self._on_switch_account
+        ).pack(side="right", padx=(4, 0), pady=6)
+
+        self._account_combo = ttk.Combobox(account_frame, state="readonly", width=30)
+        self._account_combo.pack(side="left", padx=(4, 4), pady=6)
+        self._account_combo.bind("<<ComboboxSelected>>", self._on_account_chosen)
 
         # ── Source ────────────────────────────────────────────────────────────
         source_frame = ttk.LabelFrame(self, text="Source")
@@ -345,6 +354,7 @@ class App(tk.Tk):
     def _refresh_auth_status(self) -> None:
         if auth.is_authenticated():
             self._auth_status_var.set("● Logged in")
+            self._refresh_accounts_async()
         else:
             self._auth_status_var.set("○ Not logged in")
 
@@ -360,12 +370,86 @@ class App(tk.Tk):
         self._auth_status_var.set("● Logged in")
         self._login_btn.config(state="normal")
         self._log_line("Authenticated successfully.")
+        self._refresh_accounts_async()
 
     def _on_login_error(self, msg: str) -> None:
         self._auth_status_var.set("○ Login failed")
         self._login_btn.config(state="normal")
         self._log_line(f"Login error: {msg}")
         messagebox.showerror("Login failed", msg)
+
+    # ── Accounts ──────────────────────────────────────────────────────────────
+
+    def _on_switch_account(self) -> None:
+        """Add another Google account to the same Chromium profile."""
+        if not auth.is_authenticated():
+            self._on_login()
+            return
+        self._log_line("Opening the Google account chooser — sign in with the other account…")
+        self._auth_status_var.set("Switching account…")
+        self._login_btn.config(state="disabled")
+        auth.do_login(
+            on_complete=lambda: self.after(0, self._on_switch_complete),
+            on_error=lambda msg: self.after(0, lambda: self._on_login_error(msg)),
+            add_account=True,
+        )
+
+    def _on_switch_complete(self) -> None:
+        self._login_btn.config(state="normal")
+        self._auth_status_var.set("● Logged in")
+        self._log_line("Account added — detecting accounts…")
+        self._refresh_accounts_async(select_last=True)
+
+    def _refresh_accounts_async(self, select_last: bool = False) -> None:
+        def work() -> None:
+            try:
+                found = auth.refresh_accounts()
+            except Exception as exc:  # noqa: BLE001
+                self.after(0, lambda: self._log_line(f"Account detection failed: {exc}"))
+                return
+            self.after(0, lambda: self._apply_accounts(found, select_last))
+
+        threading.Thread(target=work, name="account-detect", daemon=True).start()
+
+    def _apply_accounts(self, found: list[dict], select_last: bool) -> None:
+        self._accounts = [dict(account) for account in found]
+        labels = [str(account.get("email") or "account") for account in found]
+        self._account_combo["values"] = labels
+        if not found:
+            self._log_line("No Google accounts detected in the saved session.")
+            return
+
+        index = found[-1]["index"] if select_last else auth.selected_account_index()
+        if index not in {account["index"] for account in found}:
+            index = found[0]["index"]
+
+        position = next(
+            (pos for pos, account in enumerate(found) if account["index"] == index), 0
+        )
+        self._account_combo.current(position)
+        auth.save_accounts({"accounts": self._accounts, "selected": index})
+        self._log_line(
+            f"Accounts: {', '.join(labels)} — using {labels[position]} (/u/{index}/)"
+        )
+
+    def _current_account(self) -> tuple[int, str]:
+        accounts = self._accounts or auth.load_accounts().get("accounts", [])
+        position = self._account_combo.current()
+        if accounts and 0 <= position < len(accounts):
+            account = accounts[position]
+            return int(account["index"]), str(account.get("email") or "")
+        return auth.selected_account_index(), auth.selected_account_email()
+
+    def _on_account_chosen(self, _event=None) -> None:
+        accounts = self._accounts or auth.load_accounts().get("accounts", [])
+        position = self._account_combo.current()
+        if not (0 <= position < len(accounts)):
+            return
+        account = accounts[position]
+        auth.set_selected_account_index(int(account["index"]))
+        self._log_line(
+            f"Switched to {account.get('email')} (/u/{account['index']}/)"
+        )
 
     # ── Source ────────────────────────────────────────────────────────────────
 
@@ -383,11 +467,16 @@ class App(tk.Tk):
             return
         self._refresh_albums_btn.config(state="disabled", text="Loading…")
         self._log_line("Fetching albums…")
-        threading.Thread(target=self._fetch_albums_thread, daemon=True).start()
+        account_index, _email = self._current_account()
+        threading.Thread(
+            target=self._fetch_albums_thread, args=(account_index,), daemon=True
+        ).start()
 
-    def _fetch_albums_thread(self) -> None:
+    def _fetch_albums_thread(self, account_index: int = 0) -> None:
         try:
-            albums = gphotos_client.list_albums(auth.COOKIES_PATH)
+            albums = gphotos_client.list_albums(
+                auth.COOKIES_PATH, account_index=account_index
+            )
             self.after(0, lambda: self._on_albums_loaded(albums))
         except Exception as exc:  # noqa: BLE001
             self.after(0, lambda: self._on_albums_error(str(exc)))
@@ -511,12 +600,16 @@ class App(tk.Tk):
 
         # Continue an interrupted run of the *same* selection: the listing is
         # ordered by date, so a saved date is enough to pick up where it stopped.
+        # The account is part of that selection — two accounts have different
+        # libraries, so their bookmarks must not be mixed.
+        account_index, account_email = self._current_account()
         state_meta: dict | None = None
         resume_ts: int | None = None
         previous_state: dict | None = None
         if not is_album:
             state_meta = {
                 "source": "library",
+                "account": f"{account_email or '-'}|{account_index}",
                 "start_ts": start_ts,
                 "end_ts": end_ts,
                 "media_type": media_type,
@@ -535,6 +628,7 @@ class App(tk.Tk):
                 album_media_key=album_key,
                 media_type=media_type,
                 cancel_event=self._cancel_event,
+                account_index=account_index,
             )
         else:
             items_iter = gphotos_client.list_all_media(
@@ -544,6 +638,7 @@ class App(tk.Tk):
                 media_type=media_type,
                 cancel_event=self._cancel_event,
                 resume_ts=resume_ts,
+                account_index=account_index,
             )
 
         # Clear progress UI and start.
@@ -559,6 +654,7 @@ class App(tk.Tk):
         self._log_line(f"Destination: {space_message}")
         applog.log(
             f"run start: source={'album' if is_album else 'all'}, album={album_key or '-'}, "
+            f"account={account_email or '-'} (/u/{account_index}/), "
             f"dates={from_str or '-'}..{to_str or '-'}, media={media_type}, "
             f"delete={delete_after}, delete_videos={delete_videos}, "
             f"double_check={double_check}, workers={workers}, "
@@ -590,6 +686,8 @@ class App(tk.Tk):
                 "double_check": double_check,
                 "state_meta": state_meta,
                 "workers": workers,
+                "account_index": account_index,
+                "account_email": account_email,
             },
             daemon=True,
         )

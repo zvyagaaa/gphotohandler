@@ -68,11 +68,11 @@ class _MediaInfo:
     is_original_quality: bool
 
 
-def _make_client(cookies_path: Path):
+def _make_client(cookies_path: Path, account_index: int = 0):
     """Instantiate gpwc.Client; raises RuntimeError if authentication fails."""
     try:
         from gpwc import Client  # type: ignore
-        return Client(str(cookies_path))
+        return Client(str(cookies_path), log_level="ERROR", account_index=account_index)
     except Exception as exc:
         raise RuntimeError(
             f"Could not connect to Google Photos — "
@@ -169,11 +169,12 @@ def _build_item(item, info: _MediaInfo | None, is_video: bool) -> MediaItem:
 def list_albums(
     cookies_path: Path,
     cancel_event: threading.Event | None = None,
+    account_index: int = 0,
 ) -> list[Album]:
     """Return all albums in the user's Google Photos library."""
     from gpwc import payloads  # type: ignore
 
-    client = _make_client(cookies_path)
+    client = _make_client(cookies_path, account_index)
     albums: list[Album] = []
     page_id = None
 
@@ -204,6 +205,7 @@ def list_all_media(
     progress_cb: Callable[[int], None] | None = None,
     cancel_event: threading.Event | None = None,
     resume_ts: int | None = None,
+    account_index: int = 0,
 ) -> Iterator[MediaItem]:
     """Yield every MediaItem in the library, applying optional filters.
 
@@ -219,7 +221,7 @@ def list_all_media(
     """
     from gpwc import payloads  # type: ignore
 
-    client = _make_client(cookies_path)
+    client = _make_client(cookies_path, account_index)
     page_id = None
     count = 0
     first_page = True
@@ -309,11 +311,12 @@ def list_album_media(
     media_type: str = "ALL",
     progress_cb: Callable[[int], None] | None = None,
     cancel_event: threading.Event | None = None,
+    account_index: int = 0,
 ) -> Iterator[MediaItem]:
     """Yield every MediaItem in a specific album."""
     from gpwc import payloads  # type: ignore
 
-    client = _make_client(cookies_path)
+    client = _make_client(cookies_path, account_index)
     page_id = None
     count = 0
     seen_keys: set[str] = set()
@@ -382,9 +385,9 @@ def list_album_media(
 
 # ── Public API: write (destructive — used only by the verified-delete path) ───
 
-def make_api_client(cookies_path: Path):
+def make_api_client(cookies_path: Path, account_index: int = 0):
     """Create a gpwc.Client for write calls; raises RuntimeError on bad cookies."""
-    return _make_client(cookies_path)
+    return _make_client(cookies_path, account_index)
 
 
 def move_to_trash(api_client, dedup_keys: list[str]) -> tuple[bool, str]:

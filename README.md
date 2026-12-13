@@ -41,7 +41,8 @@ This app works around the restriction by:
 - **Resume support** — interrupted downloads pick up where they left off
 - **Resume after a crash or a closed window too** — the last processed date is saved, so a restart lists the library from that point instead of re-walking 50k items
 - **Pipelined** — downloading starts immediately while the library is still being enumerated
-- **Parallel downloads** — 1 to 6 files at once (`parallel:` in the toolbar, default 3); the listing and the trash calls stay sequential
+- **Parallel downloads** — 1 to 8 files at once (`parallel:` in the toolbar, default 3); the listing and the trash calls stay sequential
+- **Switch account** — keep several Google accounts in one browser profile, pick one in the toolbar, and the destination folder's manifest is extended rather than replaced
 - **Loop-safe listing** — stops when Google repeats a page or a `next_page_id`, so an exhausted library can never turn into an endless run
 - **Sleep prevention** — blocks system sleep/idle via `systemd-inhibit` for the duration of the download
 - **Clean cancellation** — cancel mid-job without leaving partial files
@@ -127,6 +128,27 @@ The session is saved to `~/.gphotohandler/` and reused on future runs. You only 
 | **Destination Folder** | Where files will be saved; organised into `YYYY/YYYY-MM/` subfolders automatically |
 
 Hit **Start Download** — progress is shown live. Click **Cancel** to stop cleanly.
+
+### Two Google accounts
+
+**Switch account** opens Google's account chooser (`accounts.google.com/AddSession`)
+even when a session is already active, so a second account is added to the same
+Chromium profile instead of replacing the first. The toolbar then lists every
+account Google reports for the saved cookies, and the chosen one is used for the
+listing and for deletions. Google addresses them as `photos.google.com/u/0/`,
+`/u/1/`, … and the app passes the same number as `account_index`.
+
+Notes:
+
+- the choice is stored in `~/.gphotohandler/accounts.json`; **Login /
+  Re-authenticate** replaces the whole session, **Switch account** adds to it;
+- a destination folder can serve several accounts: the manifest is keyed by
+  `media_key`, so entries from both live side by side, existing files are
+  adopted by size, and same-named files get a `_<hash>` suffix;
+- `.gphoto_account.json` in the folder remembers which account last wrote there,
+  and the log says so when it changes;
+- the resume bookmark belongs to the account as well — switching accounts in one
+  folder starts a fresh pass instead of continuing the other account's dates.
 
 ### Parallel downloads
 

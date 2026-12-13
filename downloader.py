@@ -59,6 +59,7 @@ _TIMEOUT = 60             # seconds per request
 _MANIFEST_NAME = ".gphoto_manifest.json"
 _TRASH_LOG_NAME = ".gphoto_trash_log.txt"
 _STATE_NAME = ".gphoto_resume.json"
+_ACCOUNT_NAME = ".gphoto_account.json"
 
 _STATE_SAVE_EVERY = 25      # items between resume-state writes
 _STATE_SAVE_SECONDS = 30.0  # or this many seconds, whichever comes first
@@ -879,6 +880,8 @@ def run_download_job(
     double_check: bool = False,
     state_meta: dict | None = None,
     workers: int = 1,
+    account_index: int = 0,
+    account_email: str = "",
 ) -> None:
     """Execute a download job with concurrent enumeration and downloading.
 
@@ -899,6 +902,16 @@ def run_download_job(
     dest_dir.mkdir(parents=True, exist_ok=True)
     manifest = _load_manifest(dest_dir)
     workers = max(1, min(int(workers or 1), 8))
+
+    # Which Google account last worked in this folder. Switching accounts in the
+    # same folder is fine: the manifest is keyed by media_key, so entries from
+    # both accounts live side by side and existing files are adopted by size.
+    previous_account = ""
+    try:
+        marker = json.loads((dest_dir / _ACCOUNT_NAME).read_text(encoding="utf-8"))
+        previous_account = str(marker.get("email") or "")
+    except (OSError, json.JSONDecodeError):
+        previous_account = ""
 
     counts = {
         "done": 0, "skipped": 0, "errors": 0, "trashed": 0,
@@ -1027,6 +1040,26 @@ def run_download_job(
             f"they will be saved under separate names"
         )
 
+    if manifest:
+        deleted_count = sum(1 for entry in manifest.values() if entry.get("deleted"))
+        _emit(
+            f"Manifest in this folder: {len(manifest)} entries, "
+            f"{deleted_count} already deleted on Google — it will be extended, not replaced"
+        )
+    if previous_account and account_email and previous_account.lower() != account_email.lower():
+        _emit(
+            f"This folder was last used by {previous_account}; switching to {account_email}. "
+            f"Existing files are adopted and new items are added to the same manifest"
+        )
+    if account_email:
+        try:
+            (dest_dir / _ACCOUNT_NAME).write_text(
+                json.dumps({"email": account_email, "index": account_index}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
     # Adaptive concurrency: Google answers 403/429 when it has had enough, and
     # the right reaction is to back off, not to hammer harder.
     parallel_limit = [workers]
@@ -1071,10 +1104,10 @@ def run_download_job(
 
         if trash_client is None:
             try:
-                trash_client = gphotos_api.make_api_client(cookies_path)
+                trash_client = gphotos_api.make_api_client(cookies_path, account_index)
             except Exception as exc:  # noqa: BLE001
                 deletion_disabled = f"API client for deletion unavailable: {exc}"
-                trash_errors += len(batch)
+                bump("trash_errors", len(batch))
                 progress_queue.put({
                     "phase": "trash", "trashed": 0, "failed": len(batch),
                     "reason": deletion_disabled,
