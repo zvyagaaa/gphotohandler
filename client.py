@@ -111,10 +111,43 @@ def _fallback_filename(media_key: str, is_video: bool) -> str:
     return f"{media_key}{ext}"
 
 
+_INVALID_CHARS = set('<>:"/\\|?*')
+_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{prefix}{i}" for prefix in ("COM", "LPT") for i in range(1, 10)
+}
+
+
+def safe_filename(name: str) -> str:
+    """Turn a name from Google into something Windows will actually create.
+
+    Google happily reports names like "18-08-12 09:54:17.png" or "????0032.jpg";
+    on Windows those fail with WinError 123, which used to abort a whole worker.
+    Illegal characters, control characters, trailing dots/spaces and reserved
+    device names are all handled, and very long stems are shortened.
+    """
+    cleaned = "".join(
+        "_" if (char in _INVALID_CHARS or ord(char) < 32) else char
+        for char in (name or "")
+    ).strip()
+    if not cleaned:
+        return ""
+
+    stem, dot, extension = cleaned.rpartition(".")
+    if not dot:
+        stem, extension = cleaned, ""
+    stem = stem.rstrip(" .") or "file"
+    extension = extension.rstrip(" .")
+    if stem.upper() in _RESERVED_NAMES:
+        stem = f"_{stem}"
+    if len(stem) > 120:
+        stem = stem[:120].rstrip(" .")
+    return f"{stem}.{extension}" if extension else stem
+
+
 def _build_item(item, info: _MediaInfo | None, is_video: bool) -> MediaItem:
     """Build a MediaItem from a gpwc LibraryItem/AlbumItem plus its batch info."""
     media_key = item.media_key
-    filename = (info.filename if info and info.filename else "")
+    filename = safe_filename(info.filename if info else "")
     if not filename:
         filename = _fallback_filename(media_key, is_video)
     return MediaItem(
