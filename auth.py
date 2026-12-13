@@ -32,7 +32,11 @@ def is_authenticated() -> bool:
     return COOKIES_PATH.exists() and COOKIES_PATH.stat().st_size > 50
 
 
-def do_login(on_complete: Callable[[], None], on_error: Callable[[str], None]) -> None:
+def do_login(
+    on_complete: Callable[[], None],
+    on_error: Callable[[str], None],
+    add_account: bool = False,
+) -> None:
     """Open a visible Chrome window so the user can log in to Google Photos.
 
     With add_account=True Google is asked for the account chooser instead, so a
